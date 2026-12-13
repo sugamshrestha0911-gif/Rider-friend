@@ -1,4 +1,4 @@
-Rider
+
 
 Rider is a simple tool for motorbike, bicycle, and scooter riders. Enter where you are starting and where you are going, and Rider gives you the route along with current weather conditions for the journey, so you can plan safely before you leave.
 
@@ -51,17 +51,7 @@ Select your vehicle type.
 Click Get Route.
 Check the weather panel for conditions at the start, the end, and midway points.
 Follow the turn-by-turn directions shown on the map.
-Project Structure
-rider/
-├── index.html        # Main page
-├── css/
-│   └── style.css     # Styles
-├── js/
-│   ├── app.js        # Main application logic
-│   ├── route.js      # Route fetching and display
-│   └── weather.js    # Weather fetching and alerts
-├── .env              # API keys (not committed to version control)
-└── README.md
+
 Roadmap
 Save favorite routes
 Offline access to the last saved route
