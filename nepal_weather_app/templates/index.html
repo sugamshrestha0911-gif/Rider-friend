@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nepal Live Weather & AQI Hub</title>
+  <title>Pathao Nepal • Live Weather, AQI &amp; Rider Hub</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -11,22 +11,35 @@
     <div class="brand">
       <div class="brand-icon">NP</div>
       <div>
-        <h1>Nepal Live Weather &amp; AQI Hub</h1>
+        <h1>Nepal Weather &amp; Rider Dispatch</h1>
         <span>{{ location_count }} Municipalities &amp; Rural Municipalities • ESP32-S3 Sync</span>
       </div>
     </div>
     <div class="topbar-actions">
+      <nav class="nav-tabs">
+        <a href="/" class="nav-tab active">Weather &amp; AQI</a>
+        <a href="/rider" class="nav-tab" id="riderDirectionBtn">&#127949; Rider Direction</a>
+      </nav>
       <div class="esp-pill" id="espStatusPill">
         <span class="dot" id="espDot"></span>
         <span id="espStatusText">ESP32: Checking...</span>
       </div>
-      <a href="/rider" class="btn btn-primary" id="riderDirectionBtn">
-        <span>&#127949;</span> Rider Direction &rarr;
-      </a>
     </div>
   </header>
 
   <main class="container">
+    <!-- Pathao-style Hero Banner -->
+    <section class="pathao-hero-banner">
+      <div>
+        <div class="hero-tag">&#127949; Moving Nepal Smarter • Live Weather &amp; Rider Safety</div>
+        <h2>Real-Time Weather, AQI &amp; Safe Rider Routing</h2>
+        <p>Check live conditions across all {{ location_count }} local levels of Nepal, sync instantly to your handlebar OLED, or launch Rider Direction with automatic blockage rerouting.</p>
+      </div>
+      <a href="/rider" class="btn btn-primary" style="padding:12px 20px; font-size:0.95rem;">
+        &#127949; Open Rider Direction &rarr;
+      </a>
+    </section>
+
     <!-- Search & Voice Controls -->
     <section class="card">
       <div class="search-bar-wrap">
@@ -56,7 +69,7 @@
           <button class="chip" data-city="Hetauda">Hetauda</button>
           <button class="chip" data-city="Janakpurdham">Janakpur</button>
         </div>
-        <span id="voiceStatusLabel" style="font-size:0.82rem; color:var(--muted);">Voice ready</span>
+        <span id="voiceStatusLabel" style="font-size:0.82rem; color:var(--muted); font-weight:600;">Voice ready</span>
       </div>
     </section>
 
@@ -75,12 +88,12 @@
               <span id="wIcon" style="font-size:3rem;">&#9728;&#65039;</span>
               <div>
                 <div class="temp-big" id="wTemp">--&deg;C</div>
-                <div id="wCondition" style="font-weight:600; color:var(--accent); margin-top:4px;">--</div>
+                <div id="wCondition" style="font-weight:700; color:var(--pathao-red); margin-top:4px;">--</div>
               </div>
             </div>
           </div>
           <div style="text-align:right;">
-            <div style="font-size:0.85rem; color:var(--muted);">Today High / Low</div>
+            <div style="font-size:0.82rem; color:var(--muted); font-weight:600;">Today High / Low</div>
             <div style="font-size:1.35rem; font-weight:800;" id="wHighLow">-- / --</div>
             <div style="font-size:0.8rem; color:var(--muted); margin-top:6px;" id="wCoords">--</div>
           </div>
@@ -116,7 +129,7 @@
             <span id="aqiValue">--</span>
             <span style="font-size:0.82rem; font-weight:700;">US AQI</span>
           </div>
-          <div style="font-size:0.84rem; color:var(--muted);" id="aqiAdvice">Fetching live air quality...</div>
+          <div style="font-size:0.84rem; color:var(--muted); font-weight:600;" id="aqiAdvice">Fetching live air quality...</div>
         </div>
         <div class="aqi-bar">
           <div class="aqi-pointer" id="aqiPointer" style="left:15%;"></div>
@@ -154,7 +167,7 @@
       </div>
     </section>
 
-    <!-- Hardware & ESP32 Diagnostics -->
+    <!-- Hardware & ESP32 Diagnostics (Speaker & Mic untouched) -->
     <section class="card" style="margin-top:18px;">
       <div class="card-title">
         <span>ESP32-S3 SuperMini Hardware Bridge (OLED + Speaker + Mic)</span>

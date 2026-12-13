@@ -300,10 +300,10 @@ class ESP32Bridge:
     def send_nav(self, payload: dict[str, Any]) -> bool:
         return self.send_line("NAV:" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
 
-    def speak_text(self, text: str) -> dict[str, Any]:
-        pcm = synthesize_windows_tts_pcm(text, sample_rate=16000)
+    def send_pcm(self, pcm: bytes, label: str = "PCM") -> dict[str, Any]:
+        """Stream raw 16kHz 16-bit mono PCM bytes to the ESP32 MAX98357A speaker."""
         if not pcm:
-            return {"ok": False, "error": "TTS synthesis produced empty audio"}
+            return {"ok": False, "error": "Empty PCM audio buffer"}
 
         with self._write_lock:
             if not self._ser or not self._ser.is_open:
@@ -317,12 +317,18 @@ class ESP32Bridge:
                     self._ser.write(pcm[offset : offset + chunk_size])
                     self._ser.flush()
                     time.sleep(0.004)
-                self._emit("log", {"dir": "tx", "text": f"AUDIO:{len(pcm)} bytes ({text[:50]})"})
+                self._emit("log", {"dir": "tx", "text": f"AUDIO:{len(pcm)} bytes ({label})"})
                 return {"ok": True, "bytes": len(pcm)}
             except Exception as exc:
                 self.last_error = str(exc)
                 self._handle_serial_drop()
                 return {"ok": False, "error": str(exc)}
+
+    def speak_text(self, text: str) -> dict[str, Any]:
+        pcm = synthesize_windows_tts_pcm(text, sample_rate=16000)
+        if not pcm:
+            return {"ok": False, "error": "TTS synthesis produced empty audio"}
+        return self.send_pcm(pcm, label=text[:50])
 
     def _handle_serial_drop(self) -> None:
         if self._ser:

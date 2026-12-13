@@ -20,6 +20,10 @@
     arrive: "🏁",
   };
 
+  const HAZARD_RADIUS_KM = 2.2;
+  const APPROACH_TRIGGER_KM = 5.2; // Trigger diversion well BEFORE the 2.2 km blockage circle
+  const TICK_MS = 140;
+
   const $ = (id) => document.getElementById(id);
 
   // ---------------- Map Setup (Google Maps + OSM fallback) ----------------
@@ -58,29 +62,38 @@
     { position: "topleft" }
   ).addTo(map);
 
-  // ---------------- Route & Marker State ----------------
+  // ---------------- Route, Rider & Hazard State ----------------
   let startLoc = { name: "Kathmandu", lat: 27.7172, lon: 85.324 };
   let endLoc = { name: "Pokhara", lat: 28.2096, lon: 83.9856 };
 
-  let activeRoute = null;     // { coords, distance_km, duration_min, steps, cities_along, alt }
+  let activeRoute = null;
   let primaryRouteBackup = null;
   let routeCoords = [];
   let cumDistances = [];
   let totalRouteKm = 0;
 
+  // Keeps trip progress bar smooth across reroutes
+  let initialTripKm = 0;
+  let completedKmBeforeReroute = 0;
+
   let primaryLine = null;
   let blockedLine = null;
+  let altPreviewLine = null;
   let altLine = null;
-  let hazardCircle = null;
-  let hazardMarker = null;
   let startMarker = null;
   let endMarker = null;
   let riderMarker = null;
   let cityMarkersLayer = L.layerGroup().addTo(map);
 
+  let activeHazards = []; // [{ id, type, label, lat, lon, radiusKm, circle, marker, state, diversionIdx, precomputedAlt, isPrecomputing }]
+  let hazardSeq = 0;
+  let routeGeneration = 0;
+
   let simPlaying = false;
   let simTimer = null;
+  let simDistKm = 0; // Exact distance along current routeCoords
   let simIndex = 0;
+  let isHoldingForReroute = false;
   let currentPos = [startLoc.lat, startLoc.lon];
   let lastSyncedCity = "";
   let lastSyncTime = 0;
@@ -90,11 +103,12 @@
 
   const riderIcon = L.divIcon({
     className: "rider-marker-icon",
-    html: `<div style="width:24px;height:24px;border-radius:50%;background:#38bdf8;border:3px solid #fff;box-shadow:0 0 14px #38bdf8;display:grid;place-items:center;font-size:12px;">🏍️</div>`,
-    iconSize: [24, 24],
-    iconAnchor: [12, 12],
+    html: `<div class="rider-pin-pulse">🏍️</div>`,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
   });
 
+  // ---------------- Geometry Helpers ----------------
   function haversineKm(lat1, lon1, lat2, lon2) {
     const R = 6371;
     const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -107,6 +121,23 @@
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
+  function pointToSegmentKm(latP, lonP, latA, lonA, latB, lonB) {
+    const ky = 111.32;
+    const kx = 111.32 * Math.cos((latP * Math.PI) / 180);
+    const ax = (lonA - lonP) * kx;
+    const ay = (latA - latP) * ky;
+    const bx = (lonB - lonP) * kx;
+    const by = (latB - latP) * ky;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq <= 1e-12) return Math.hypot(ax, ay);
+    let t = (-(ax * dx + ay * dy)) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    return Math.hypot(ax + t * dx, ay + t * dy);
+  }
+
   function computeCumDist(coords) {
     const out = [0];
     let total = 0;
@@ -115,6 +146,95 @@
       out.push(total);
     }
     return out;
+  }
+
+  function interpolateAtDist(coords, cumDists, targetKm) {
+    if (!coords.length) return { pos: [startLoc.lat, startLoc.lon], index: 0 };
+    if (targetKm <= 0) return { pos: coords[0], index: 0 };
+    const maxKm = cumDists[cumDists.length - 1] || 0;
+    if (targetKm >= maxKm) {
+      return { pos: coords[coords.length - 1], index: coords.length - 1 };
+    }
+    let lo = 0;
+    let hi = cumDists.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cumDists[mid] <= targetKm) lo = mid;
+      else hi = mid;
+    }
+    const segStart = cumDists[lo];
+    const segEnd = cumDists[hi];
+    const segLen = segEnd - segStart;
+    const t = segLen > 1e-6 ? (targetKm - segStart) / segLen : 0;
+    const lat = coords[lo][0] + (coords[hi][0] - coords[lo][0]) * t;
+    const lon = coords[lo][1] + (coords[hi][1] - coords[lo][1]) * t;
+    return { pos: [lat, lon], index: lo };
+  }
+
+  function analyzeHazardOnRoute(coords, cumDists, fromIdx, hLat, hLon, radiusKm) {
+    if (!coords || coords.length < 2 || fromIdx >= coords.length - 1) {
+      return { affectsRoute: false, minSegmentDist: 1e9, firstHitIdx: -1, diversionIdx: fromIdx };
+    }
+
+    let minSegDist = 1e9;
+    let firstHitIdx = -1;
+    for (let i = fromIdx; i < coords.length - 1; i++) {
+      const d = pointToSegmentKm(hLat, hLon, coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
+      if (d < minSegDist) minSegDist = d;
+      if (firstHitIdx === -1 && d <= radiusKm + 0.5) {
+        firstHitIdx = i;
+      }
+    }
+
+    const affectsRoute = firstHitIdx !== -1;
+    let diversionIdx = fromIdx;
+    if (affectsRoute) {
+      // Walk backward from firstHitIdx until we are safely outside APPROACH_TRIGGER_KM
+      diversionIdx = fromIdx;
+      for (let i = firstHitIdx; i >= fromIdx; i--) {
+        const dPt = haversineKm(coords[i][0], coords[i][1], hLat, hLon);
+        if (dPt >= APPROACH_TRIGGER_KM) {
+          diversionIdx = i;
+          break;
+        }
+      }
+    }
+
+    return {
+      affectsRoute,
+      minSegmentDist,
+      firstHitIdx,
+      diversionIdx,
+      distAlongToDiversionKm: Math.max(0, (cumDists[diversionIdx] || 0) - (cumDists[fromIdx] || 0)),
+    };
+  }
+
+  // ---------------- Screen Warning Notifications & UI Updates ----------------
+  function showScreenWarning(severity, title, body, badgeText = "ALERT") {
+    const toast = $("screenWarningToast");
+    if (toast) {
+      toast.classList.remove("warn-amber", "warn-red", "warn-green", "visible");
+      toast.classList.add(
+        severity === "green" ? "warn-green" : severity === "amber" ? "warn-amber" : "warn-red",
+        "visible"
+      );
+      if ($("screenWarningBadge")) $("screenWarningBadge").textContent = badgeText;
+      if ($("screenWarningTitle")) $("screenWarningTitle").textContent = title;
+      if ($("screenWarningBody")) $("screenWarningBody").textContent = body;
+    }
+
+    const banner = $("hazardAlertBanner");
+    if (banner) {
+      banner.textContent = `${title} — ${body}`;
+      banner.classList.add("active");
+    }
+  }
+
+  function hideScreenWarning() {
+    const toast = $("screenWarningToast");
+    if (toast) toast.classList.remove("visible");
+    const banner = $("hazardAlertBanner");
+    if (banner) banner.classList.remove("active");
   }
 
   function updateGoogleMapsLink(lat, lon) {
@@ -161,18 +281,58 @@
     });
   }
 
+  function renderDirectionSteps(distKmDone) {
+    const list = $("altDirectionsList");
+    const card = $("altDirectionsCard");
+    if (!list) return;
+    const steps = activeRoute?.steps || [];
+    if (card) {
+      card.classList.toggle("is-alt", Boolean(activeRoute?.alt));
+    }
+    if ($("altDirHeaderLabel")) {
+      $("altDirHeaderLabel").textContent = activeRoute?.alt
+        ? "Alternative Directions (Active)"
+        : "Turn-by-Turn Directions";
+    }
+    if (!steps.length) {
+      list.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Compute a route to see turn directions.</div>`;
+      return;
+    }
+
+    let activeStepIdx = 0;
+    for (let i = 0; i < steps.length; i++) {
+      if ((steps[i].start_km || 0) <= distKmDone + 0.35) activeStepIdx = i;
+      else break;
+    }
+
+    list.innerHTML = "";
+    steps.slice(0, 12).forEach((s, idx) => {
+      const row = document.createElement("div");
+      row.className = `dir-step-item${idx === activeStepIdx ? " active" : ""}${activeRoute?.alt ? " alt" : ""}`;
+      const arrow = MANEUVER_ARROW[s.maneuver] || "⬆️";
+      row.innerHTML = `
+        <span class="dir-step-icon">${arrow}</span>
+        <div style="min-width:0; flex:1;">
+          <div class="dir-step-text">${s.instruction}</div>
+          <div class="dir-step-meta">${s.road ? s.road + " • " : ""}${Number(s.distance_km || 0).toFixed(1)} km</div>
+        </div>
+      `;
+      list.appendChild(row);
+    });
+  }
+
   function findStepAtDistance(distKm) {
     const steps = activeRoute?.steps || [];
     if (!steps.length) return { maneuver: "straight", instruction: `Head toward ${endLoc.name}` };
     let chosen = steps[0];
     for (const s of steps) {
-      if ((s.start_km || 0) <= distKm + 0.5) chosen = s;
+      if ((s.start_km || 0) <= distKm + 0.35) chosen = s;
       else break;
     }
     return chosen;
   }
 
-  function findCityAtProgress(lat, lon, routeIdx) {
+  function findCityAtProgress(lat, lon) {
     const cities = activeRoute?.cities_along || [];
     if (!cities.length) return "";
     let best = cities[0];
@@ -190,13 +350,14 @@
   async function syncRiderToBackend(lat, lon, distKmDone, totalKm, step, cityName, hazardLabel = "", force = false) {
     const now = Date.now();
     const cityChanged = cityName && cityName !== lastSyncedCity;
-    if (!force && !cityChanged && now - lastSyncTime < 2200) return;
+    if (!force && !cityChanged && !hazardLabel && now - lastSyncTime < 2200) return;
 
     lastSyncTime = now;
     const remKm = Math.max(0, totalKm - distKmDone);
     const ratio = totalKm > 0 ? remKm / totalKm : 0;
-    const etaMin = Math.max(1, Math.round((activeRoute?.duration_min || 60) * ratio));
-    const progress = totalKm > 0 ? Math.min(100, (distKmDone / totalKm) * 100) : 0;
+    const etaMin = remKm <= 0.1 ? 0 : Math.max(1, Math.round((activeRoute?.duration_min || 60) * ratio));
+    const overallTotal = Math.max(initialTripKm, completedKmBeforeReroute + totalKm, 1);
+    const progress = Math.min(100, ((completedKmBeforeReroute + distKmDone) / overallTotal) * 100);
 
     try {
       const r = await fetch("/api/rider/sync", {
@@ -238,22 +399,29 @@
     } catch (_) {}
   }
 
-  function updateHudAtIndex(idx, forceSync = false) {
+  function updateHudAtDistance(distKm, forceSync = false, hazardLabelForSync = "") {
     if (!routeCoords.length) return;
-    const clamped = Math.max(0, Math.min(routeCoords.length - 1, idx));
-    const pt = routeCoords[clamped];
-    currentPos = pt;
+    const maxRouteKm = cumDistances[cumDistances.length - 1] || totalRouteKm || 0;
+    const clampedDist = Math.max(0, Math.min(maxRouteKm, distKm));
+    const { pos, index } = interpolateAtDist(routeCoords, cumDistances, clampedDist);
 
-    if (riderMarker) riderMarker.setLatLng(pt);
-    updateGoogleMapsLink(pt[0], pt[1]);
+    simDistKm = clampedDist;
+    simIndex = index;
+    currentPos = pos;
 
-    const doneKm = cumDistances[clamped] || 0;
+    if (riderMarker) riderMarker.setLatLng(pos);
+    updateGoogleMapsLink(pos[0], pos[1]);
+
+    // Scale display remaining km to route's official distance_km
+    const scale = maxRouteKm > 0 ? totalRouteKm / maxRouteKm : 1;
+    const doneKm = clampedDist * scale;
     const remKm = Math.max(0, totalRouteKm - doneKm);
-    const pct = totalRouteKm > 0 ? Math.min(100, (doneKm / totalRouteKm) * 100) : 100;
+    const overallTotal = Math.max(initialTripKm, completedKmBeforeReroute + totalRouteKm, 1);
+    const pct = clampedDist >= maxRouteKm - 0.01 ? 100 : Math.min(99.5, ((completedKmBeforeReroute + doneKm) / overallTotal) * 100);
     const ratio = totalRouteKm > 0 ? remKm / totalRouteKm : 0;
-    const etaMin = clamped >= routeCoords.length - 1 ? 0 : Math.max(1, Math.round((activeRoute?.duration_min || 60) * ratio));
+    const etaMin = clampedDist >= maxRouteKm - 0.01 ? 0 : Math.max(1, Math.round((activeRoute?.duration_min || 60) * ratio));
 
-    const step = clamped >= routeCoords.length - 1
+    const step = clampedDist >= maxRouteKm - 0.01
       ? { maneuver: "arrive", instruction: `Arrived at ${endLoc.name}` }
       : findStepAtDistance(doneKm);
 
@@ -265,60 +433,85 @@
     $("hudDestEta").textContent = `> ${endLoc.name} • ${remKm.toFixed(1)} km • ${etaMin} min`;
     $("hudInstruction").textContent = step.instruction;
 
-    const city = findCityAtProgress(pt[0], pt[1], clamped);
-    syncRiderToBackend(pt[0], pt[1], doneKm, totalRouteKm, step, city, "", forceSync);
+    renderDirectionSteps(doneKm);
+
+    const city = findCityAtProgress(pos[0], pos[1]);
+    syncRiderToBackend(pos[0], pos[1], doneKm, totalRouteKm, step, city, hazardLabelForSync, forceSync);
   }
 
-  function drawRouteOnMap(route, isAlt = false) {
+  // ---------------- Map Drawing ----------------
+  function clearHazardLayers() {
+    activeHazards.forEach((h) => {
+      if (h.circle) map.removeLayer(h.circle);
+      if (h.marker) map.removeLayer(h.marker);
+    });
+    activeHazards = [];
+    if (altPreviewLine) {
+      map.removeLayer(altPreviewLine);
+      altPreviewLine = null;
+    }
+    if (blockedLine) {
+      map.removeLayer(blockedLine);
+      blockedLine = null;
+    }
+    if (altLine) {
+      map.removeLayer(altLine);
+      altLine = null;
+    }
+    hideScreenWarning();
+  }
+
+  function drawRouteOnMap(route, isAlt = false, blockedTailCoords = null) {
     if (!route || !route.coords?.length) return;
 
     if (!isAlt) {
       if (primaryLine) map.removeLayer(primaryLine);
       if (blockedLine) { map.removeLayer(blockedLine); blockedLine = null; }
+      if (altPreviewLine) { map.removeLayer(altPreviewLine); altPreviewLine = null; }
       if (altLine) { map.removeLayer(altLine); altLine = null; }
-      if (hazardCircle) { map.removeLayer(hazardCircle); hazardCircle = null; }
-      if (hazardMarker) { map.removeLayer(hazardMarker); hazardMarker = null; }
-      $("hazardAlertBanner").classList.remove("active");
 
       primaryLine = L.polyline(route.coords, {
-        color: "#38bdf8",
+        color: "#E83434",
         weight: 6,
         opacity: 0.9,
       }).addTo(map);
       map.fitBounds(primaryLine.getBounds(), { padding: [45, 45] });
     } else {
-      // Turn original remaining route into dashed red blocked line
+      if (altPreviewLine) {
+        map.removeLayer(altPreviewLine);
+        altPreviewLine = null;
+      }
       if (primaryLine) {
+        // Keep the already-ridden portion muted, or replace with blocked tail
         map.removeLayer(primaryLine);
         primaryLine = null;
       }
       if (blockedLine) map.removeLayer(blockedLine);
-      const blockedTail = routeCoords.slice(simIndex);
-      if (blockedTail.length >= 2) {
-        blockedLine = L.polyline(blockedTail, {
+      const tail = blockedTailCoords || routeCoords.slice(simIndex);
+      if (tail.length >= 2) {
+        blockedLine = L.polyline(tail, {
           color: "#ef4444",
           weight: 5,
           opacity: 0.85,
-          dashArray: "10, 8",
+          dashArray: "9, 9",
         }).addTo(map);
       }
 
       if (altLine) map.removeLayer(altLine);
       altLine = L.polyline(route.coords, {
-        color: "#22c55e",
+        color: "#16a34a",
         weight: 6,
         opacity: 0.95,
       }).addTo(map);
     }
 
-    // Update city dots along active route
     cityMarkersLayer.clearLayers();
     (route.cities_along || []).forEach((c) => {
       L.circleMarker([c.lat, c.lon], {
-        radius: 4,
-        color: "#f8fafc",
-        fillColor: "#0ea5e9",
-        fillOpacity: 0.9,
+        radius: 4.5,
+        color: "#ffffff",
+        fillColor: isAlt ? "#16a34a" : "#E83434",
+        fillOpacity: 0.95,
         weight: 1.5,
       })
         .bindTooltip(`${c.name} (${c.district})`)
@@ -341,9 +534,14 @@
     }
   }
 
+  // ---------------- Route Computation & Rerouting ----------------
   async function computeRoute() {
     pauseRide();
-    $("hudInstruction").textContent = "Computing OSRM driving route...";
+    isHoldingForReroute = false;
+    const gen = ++routeGeneration;
+    clearHazardLayers();
+    $("hudInstruction").textContent = "Computing driving route...";
+
     const r = await fetch("/api/rider/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -358,140 +556,376 @@
         end_name: endLoc.name,
       }),
     });
+    if (gen !== routeGeneration) return;
     if (!r.ok) {
       $("hudInstruction").textContent = "Failed to compute route";
       return;
     }
     const data = await r.json();
+    if (gen !== routeGeneration) return;
+
     primaryRouteBackup = data;
     startLoc = data.start;
     endLoc = data.end;
+    initialTripKm = data.distance_km || 1;
+    completedKmBeforeReroute = 0;
+    simDistKm = 0;
     simIndex = 0;
     lastSyncedCity = "";
     passedCities = [];
     renderCitiesPassed();
     drawRouteOnMap(data, false);
     if (data.current_weather) updateCornerWeather(data.current_weather);
-    updateHudAtIndex(0, true);
+    updateHudAtDistance(0, true);
   }
 
+  function serializeActiveHazards() {
+    return activeHazards.map((h) => ({
+      lat: h.lat,
+      lon: h.lon,
+      radius_km: h.radiusKm,
+      type: h.type,
+    }));
+  }
+
+  async function fetchRerouteForHazard(hazard, fromLat, fromLon, tailCoords, speakAlert) {
+    const doneKm = (cumDistances[simIndex] || 0);
+    const overallTotal = Math.max(initialTripKm, completedKmBeforeReroute + totalRouteKm, 1);
+    const pct = Math.min(99, ((completedKmBeforeReroute + doneKm) / overallTotal) * 100);
+
+    const r = await fetch("/api/rider/reroute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cur_lat: fromLat,
+        cur_lon: fromLon,
+        dest_lat: endLoc.lat,
+        dest_lon: endLoc.lon,
+        dest_name: endLoc.name,
+        hazard_lat: hazard.lat,
+        hazard_lon: hazard.lon,
+        hazard_type: hazard.type,
+        hazard_radius_km: hazard.radiusKm,
+        hazards: serializeActiveHazards(),
+        original_tail: tailCoords,
+        speak_alert: speakAlert,
+        progress: pct,
+      }),
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  }
+
+  function applyAltRoute(altData, hazard, junctionPos, tailCoords) {
+    if (!altData || !altData.coords?.length) return;
+    // Ensure the alt route starts cleanly at rider's exact current position so marker never teleports backwards
+    const first = altData.coords[0];
+    if (haversineKm(junctionPos[0], junctionPos[1], first[0], first[1]) > 0.05) {
+      altData.coords.unshift([Number(junctionPos[0].toFixed(6)), Number(junctionPos[1].toFixed(6))]);
+    }
+
+    const scale = (cumDistances[cumDistances.length - 1] || 0) > 0
+      ? totalRouteKm / cumDistances[cumDistances.length - 1]
+      : 1;
+    completedKmBeforeReroute += simDistKm * scale;
+
+    drawRouteOnMap(altData, true, tailCoords);
+    simDistKm = 0;
+    simIndex = 0;
+    hazard.state = "bypassed";
+
+    // Mark any other monitoring hazards that the new alt route already avoids as bypassed
+    activeHazards.forEach((h) => {
+      if (h.state === "monitoring") {
+        const chk = analyzeHazardOnRoute(altData.coords, computeCumDist(altData.coords), 0, h.lat, h.lon, h.radiusKm);
+        if (!chk.affectsRoute) h.state = "bypassed";
+      }
+    });
+
+    const firstStep = altData.steps?.[0]?.instruction || `Take alternative route to ${endLoc.name}`;
+    showScreenWarning(
+      "green",
+      `⚠️ ${hazard.label} Bypassed — Alternative Direction Active`,
+      `${firstStep} (${altData.distance_km} km • ${altData.duration_min} min)`,
+      "ALT ROUTE"
+    );
+
+    if (altData.current_weather) updateCornerWeather(altData.current_weather);
+    updateHudAtDistance(0, true, hazard.label);
+  }
+
+  async function precomputeAlternativeForHazard(hazard, gen) {
+    if (hazard.isPrecomputing || hazard.state !== "monitoring") return;
+    hazard.isPrecomputing = true;
+    const divIdx = Math.max(simIndex, Math.min(routeCoords.length - 2, hazard.diversionIdx));
+    const divPt = routeCoords[divIdx];
+    const tail = routeCoords.slice(divIdx);
+
+    try {
+      const altData = await fetchRerouteForHazard(hazard, divPt[0], divPt[1], tail, false);
+      if (gen !== routeGeneration || !altData || hazard.state !== "monitoring") return;
+      hazard.precomputedAlt = altData;
+
+      // Show subtle dashed green standby preview so user sees upcoming alternative direction before reaching blockage
+      if (altPreviewLine) map.removeLayer(altPreviewLine);
+      altPreviewLine = L.polyline(altData.coords, {
+        color: "#16a34a",
+        weight: 4,
+        opacity: 0.6,
+        dashArray: "6, 8",
+      }).addTo(map);
+    } catch (_) {
+    } finally {
+      hazard.isPrecomputing = false;
+    }
+  }
+
+  async function activateDiversionNow(hazard, holdPos) {
+    if (hazard.state === "bypassed" || hazard.state === "rerouting") return;
+    const gen = routeGeneration;
+    const pos = holdPos || currentPos;
+    const tail = routeCoords.slice(simIndex);
+
+    // If precomputed alternative starts close to our current diversion point, switch instantaneously!
+    if (hazard.precomputedAlt && hazard.precomputedAlt.coords?.length) {
+      const altStart = hazard.precomputedAlt.coords[0];
+      if (haversineKm(pos[0], pos[1], altStart[0], altStart[1]) <= 1.2) {
+        applyAltRoute(hazard.precomputedAlt, hazard, pos, tail);
+        // If user enabled Speak Alert, trigger backend alert without interrupting movement
+        if ($("speakHazardToggle")?.checked) {
+          syncRiderToBackend(pos[0], pos[1], 0, totalRouteKm, findStepAtDistance(0), findCityAtProgress(pos[0], pos[1]), hazard.label, true);
+        }
+        return;
+      }
+    }
+
+    // Otherwise hold rider safely BEFORE the blockage while computing alternative route
+    hazard.state = "rerouting";
+    isHoldingForReroute = true;
+
+    showScreenWarning(
+      "red",
+      `⚠️ ${hazard.label} Ahead! Stopping Before Blockage`,
+      `Calculating safe alternative direction around ${hazard.label.toLowerCase()}...`,
+      "WARNING"
+    );
+
+    // Push immediate warning notification to ESP32 OLED screen
+    syncRiderToBackend(
+      pos[0],
+      pos[1],
+      simDistKm,
+      totalRouteKm,
+      { maneuver: "reroute", instruction: `Avoid ${hazard.label}` },
+      findCityAtProgress(pos[0], pos[1]),
+      hazard.label,
+      true
+    );
+
+    try {
+      const altData = await fetchRerouteForHazard(
+        hazard,
+        pos[0],
+        pos[1],
+        tail,
+        Boolean($("speakHazardToggle")?.checked)
+      );
+      if (gen !== routeGeneration) return;
+      if (altData) {
+        applyAltRoute(altData, hazard, pos, tail);
+      } else {
+        hazard.state = "monitoring";
+      }
+    } finally {
+      if (gen === routeGeneration) {
+        isHoldingForReroute = false;
+      }
+    }
+  }
+
+  async function placeHazardAt(hazardType, hLat, hLon) {
+    if (!routeCoords.length) return;
+    const gen = routeGeneration;
+    const label = hazardType.toUpperCase().replace(/_/g, " ");
+
+    const circle = L.circle([hLat, hLon], {
+      radius: HAZARD_RADIUS_KM * 1000,
+      color: "#E83434",
+      fillColor: "#ef4444",
+      fillOpacity: 0.24,
+      weight: 2.5,
+    }).addTo(map);
+
+    const marker = L.marker([hLat, hLon], {
+      icon: L.divIcon({
+        className: "hazard-pin",
+        html: `<div class="hazard-pin-badge">⚠️ ${label}</div>`,
+        iconAnchor: [52, 14],
+      }),
+    }).addTo(map);
+
+    const analysis = analyzeHazardOnRoute(routeCoords, cumDistances, simIndex, hLat, hLon, HAZARD_RADIUS_KM);
+    const directDistKm = haversineKm(currentPos[0], currentPos[1], hLat, hLon);
+
+    const hazard = {
+      id: ++hazardSeq,
+      type: hazardType,
+      label,
+      lat: hLat,
+      lon: hLon,
+      radiusKm: HAZARD_RADIUS_KM,
+      circle,
+      marker,
+      state: analysis.affectsRoute ? "monitoring" : "off_route",
+      diversionIdx: analysis.diversionIdx,
+      precomputedAlt: null,
+      isPrecomputing: false,
+    };
+    activeHazards.push(hazard);
+
+    if (!analysis.affectsRoute && directDistKm > APPROACH_TRIGGER_KM) {
+      showScreenWarning(
+        "amber",
+        `📌 ${label} Marked on Map`,
+        `Placed ${directDistKm.toFixed(1)} km away (off current route). Future reroutes will avoid this zone.`,
+        "MAP BLOCK"
+      );
+      return;
+    }
+
+    // Immediate warning notification on website screen + ESP32 OLED screen
+    syncRiderToBackend(
+      currentPos[0],
+      currentPos[1],
+      simDistKm,
+      totalRouteKm,
+      findStepAtDistance(simDistKm),
+      findCityAtProgress(currentPos[0], currentPos[1]),
+      label,
+      true
+    );
+
+    // If rider is ALREADY close to the blockage (within APPROACH_TRIGGER_KM) or diversion point is right here:
+    if (directDistKm <= APPROACH_TRIGGER_KM + 0.4 || analysis.diversionIdx <= simIndex + 2) {
+      await activateDiversionNow(hazard, currentPos);
+    } else {
+      // Blockage is further ahead: notify rider now & pre-compute standby alt route, then auto-divert when getting close!
+      showScreenWarning(
+        "amber",
+        `⚠️ ${label} Reported ${directDistKm.toFixed(1)} km Ahead`,
+        `Warning sent to screen. Alternative direction will activate automatically as you get close (~${APPROACH_TRIGGER_KM.toFixed(0)} km before blockage).`,
+        "AHEAD"
+      );
+      precomputeAlternativeForHazard(hazard, gen);
+    }
+  }
+
+  function triggerHazardAhead(hazardType) {
+    if (!routeCoords.length) return;
+    // Place hazard strictly ahead of rider (~12-16 km ahead if available, or ~35% of remaining route, min 6.5 km if possible)
+    const remainingKm = Math.max(0, (cumDistances[cumDistances.length - 1] || 0) - simDistKm);
+    let targetOffsetKm = Math.min(18, Math.max(6.5, remainingKm * 0.32));
+    if (remainingKm < 8) {
+      targetOffsetKm = Math.max(1.5, remainingKm * 0.55);
+    }
+    const targetKm = Math.min((cumDistances[cumDistances.length - 1] || 0) - 0.5, simDistKm + targetOffsetKm);
+    const { pos } = interpolateAtDist(routeCoords, cumDistances, targetKm);
+    placeHazardAt(hazardType, pos[0], pos[1]);
+  }
+
+  function clearHazards() {
+    clearHazardLayers();
+    if (primaryRouteBackup) {
+      computeRoute();
+    }
+  }
+
+  // ---------------- Glitch-Free Distance-Based Ride Loop ----------------
   function startRide() {
     if (!routeCoords.length) return;
-    if (simIndex >= routeCoords.length - 1) simIndex = 0;
+    const maxRouteKm = cumDistances[cumDistances.length - 1] || 0;
+    if (simDistKm >= maxRouteKm - 0.05) {
+      simDistKm = 0;
+      simIndex = 0;
+      completedKmBeforeReroute = 0;
+    }
     simPlaying = true;
     $("startRideBtn").innerHTML = "&#10074;&#10074; Pause Ride";
     $("startRideBtn").classList.remove("btn-green");
-    $("startRideBtn").classList.add("btn-amber");
+    $("startRideBtn").classList.add("btn-primary");
 
     clearInterval(simTimer);
     simTimer = setInterval(() => {
-      if (!simPlaying) return;
+      if (!simPlaying || isHoldingForReroute || !routeCoords.length) return;
+
       const speed = parseInt($("speedSlider").value, 10) || 6;
-      const stepPts = Math.max(1, Math.round((routeCoords.length / 450) * (speed / 3)));
-      simIndex = Math.min(routeCoords.length - 1, simIndex + stepPts);
-      updateHudAtIndex(simIndex, false);
-      if (simIndex >= routeCoords.length - 1) {
-        pauseRide();
-        updateHudAtIndex(routeCoords.length - 1, true);
+      // Smooth distance step: 0.06 km * speed per 140ms tick
+      const stepKm = Math.max(0.05, speed * 0.065);
+      const maxKm = cumDistances[cumDistances.length - 1] || 0;
+      let nextDistKm = Math.min(maxKm, simDistKm + stepKm);
+
+      // PROXIMITY GUARD: Check BEFORE advancing so rider NEVER crosses into a blockage
+      const { pos: nextPos, index: nextIdx } = interpolateAtDist(routeCoords, cumDistances, nextDistKm);
+      for (const h of activeHazards) {
+        if (h.state !== "monitoring") continue;
+
+        const dCur = haversineKm(currentPos[0], currentPos[1], h.lat, h.lon);
+        const dNext = haversineKm(nextPos[0], nextPos[1], h.lat, h.lon);
+        const divKm = cumDistances[h.diversionIdx] ?? maxKm;
+
+        if (dCur <= APPROACH_TRIGGER_KM || dNext <= APPROACH_TRIGGER_KM || nextIdx >= h.diversionIdx || nextDistKm >= divKm) {
+          // Clamp right at the safe diversion point BEFORE the blockage
+          const safeKm = Math.max(simDistKm, Math.min(divKm, nextDistKm));
+          const safePt = interpolateAtDist(routeCoords, cumDistances, safeKm);
+          updateHudAtDistance(safeKm, false);
+          activateDiversionNow(h, safePt.pos);
+          return;
+        }
+
+        // Update live approach countdown in warning banner while getting closer
+        if (dNext <= 15.0) {
+          const banner = $("hazardAlertBanner");
+          if (banner && banner.classList.contains("active")) {
+            banner.textContent = `⚠️ ${h.label} in ${dNext.toFixed(1)} km — Alternative direction triggers at ${APPROACH_TRIGGER_KM.toFixed(1)} km`;
+          }
+          if ($("screenWarningToast")?.classList.contains("visible") && $("screenWarningToast")?.classList.contains("warn-amber")) {
+            $("screenWarningTitle").textContent = `⚠️ ${h.label} Approaching (${dNext.toFixed(1)} km)`;
+          }
+        }
       }
-    }, 180);
+
+      updateHudAtDistance(nextDistKm, false);
+
+      if (nextDistKm >= maxKm - 0.01) {
+        pauseRide();
+        updateHudAtDistance(maxKm, true);
+      }
+    }, TICK_MS);
   }
 
   function pauseRide() {
     simPlaying = false;
     clearInterval(simTimer);
     $("startRideBtn").innerHTML = "&#9654; Start Ride";
-    $("startRideBtn").classList.remove("btn-amber");
+    $("startRideBtn").classList.remove("btn-primary");
     $("startRideBtn").classList.add("btn-green");
   }
 
   function resetRide() {
     pauseRide();
+    isHoldingForReroute = false;
+    routeGeneration++;
+    clearHazardLayers();
     if (primaryRouteBackup) {
+      initialTripKm = primaryRouteBackup.distance_km || 1;
+      completedKmBeforeReroute = 0;
+      simDistKm = 0;
       simIndex = 0;
       lastSyncedCity = "";
       passedCities = [];
       renderCitiesPassed();
       drawRouteOnMap(primaryRouteBackup, false);
-      updateHudAtIndex(0, true);
-    }
-  }
-
-  async function triggerHazardAt(hazardType, hLat, hLon) {
-    if (!routeCoords.length) return;
-    const curPt = routeCoords[Math.min(simIndex, routeCoords.length - 1)];
-    const doneKm = cumDistances[simIndex] || 0;
-    const pct = totalRouteKm > 0 ? (doneKm / totalRouteKm) * 100 : 0;
-
-    if (hazardCircle) map.removeLayer(hazardCircle);
-    if (hazardMarker) map.removeLayer(hazardMarker);
-
-    const label = hazardType.toUpperCase().replace("_", " ");
-    hazardCircle = L.circle([hLat, hLon], {
-      radius: 2200,
-      color: "#ef4444",
-      fillColor: "#ef4444",
-      fillOpacity: 0.28,
-      weight: 2,
-    }).addTo(map);
-
-    hazardMarker = L.marker([hLat, hLon], {
-      icon: L.divIcon({
-        className: "hazard-pin",
-        html: `<div style="background:#ef4444;color:#fff;padding:3px 7px;border-radius:8px;font-size:11px;font-weight:800;white-space:nowrap;border:2px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.5);">⚠️ ${label}</div>`,
-        iconAnchor: [40, 12],
-      }),
-    }).addTo(map);
-
-    const banner = $("hazardAlertBanner");
-    banner.textContent = `⚠️ ${label} detected ahead! Calculating alternative route...`;
-    banner.classList.add("active");
-
-    const r = await fetch("/api/rider/reroute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        cur_lat: curPt[0],
-        cur_lon: curPt[1],
-        dest_lat: endLoc.lat,
-        dest_lon: endLoc.lon,
-        dest_name: endLoc.name,
-        hazard_lat: hLat,
-        hazard_lon: hLon,
-        hazard_type: hazardType,
-        hazard_radius_km: 2.2,
-        original_tail: routeCoords.slice(simIndex),
-        speak_alert: $("speakHazardToggle").checked,
-        progress: pct,
-      }),
-    });
-
-    if (!r.ok) return;
-    const altData = await r.json();
-    drawRouteOnMap(altData, true);
-    simIndex = 0;
-    banner.textContent = `⚠️ ${label} bypassed! Taking Alternative Route (${altData.source}).`;
-    if (altData.current_weather) updateCornerWeather(altData.current_weather);
-    updateHudAtIndex(0, true);
-  }
-
-  function triggerHazardAhead(hazardType) {
-    if (!routeCoords.length) return;
-    const aheadOffset = Math.max(8, Math.floor((routeCoords.length - simIndex) * 0.25));
-    const targetIdx = Math.min(routeCoords.length - 3, simIndex + aheadOffset);
-    const pt = routeCoords[targetIdx];
-    triggerHazardAt(hazardType, pt[0], pt[1]);
-  }
-
-  function clearHazards() {
-    if (blockedLine) { map.removeLayer(blockedLine); blockedLine = null; }
-    if (altLine) { map.removeLayer(altLine); altLine = null; }
-    if (hazardCircle) { map.removeLayer(hazardCircle); hazardCircle = null; }
-    if (hazardMarker) { map.removeLayer(hazardMarker); hazardMarker = null; }
-    $("hazardAlertBanner").classList.remove("active");
-    if (primaryRouteBackup) {
-      // Restore primary route from current position or start
-      computeRoute();
+      updateHudAtDistance(0, true);
     }
   }
 
@@ -539,7 +973,6 @@
 
   // ---------------- Event Listeners ----------------
   $("computeRouteBtn").addEventListener("click", async () => {
-    // Allow typed city names without clicking dropdown
     const sq = $("startInput").value.trim();
     const eq = $("endInput").value.trim();
     if (sq && sq.toLowerCase() !== startLoc.name.toLowerCase()) {
@@ -588,6 +1021,14 @@
         if (riderMarker) riderMarker.setLatLng(currentPos);
         map.panTo(currentPos);
         updateGoogleMapsLink(lat, lon);
+
+        for (const h of activeHazards) {
+          if (h.state === "monitoring" && haversineKm(lat, lon, h.lat, h.lon) <= APPROACH_TRIGGER_KM) {
+            activateDiversionNow(h, currentPos);
+            break;
+          }
+        }
+
         const remKm = haversineKm(lat, lon, endLoc.lat, endLoc.lon);
         syncRiderToBackend(lat, lon, Math.max(0, totalRouteKm - remKm), Math.max(totalRouteKm, remKm), { maneuver: "straight", instruction: `Head to ${endLoc.name}` }, "", "", false);
       }, null, { enableHighAccuracy: true });
@@ -618,19 +1059,25 @@
 
   $("btnClickMapHazard").addEventListener("click", () => {
     clickToBlockMode = !clickToBlockMode;
-    $("btnClickMapHazard").classList.toggle("btn-red", clickToBlockMode);
-    $("btnClickMapHazard").textContent = clickToBlockMode ? "📍 Click Map Now..." : "📌 Click Map to Block";
+    $("btnClickMapHazard").classList.toggle("btn-primary", clickToBlockMode);
+    $("btnClickMapHazard").textContent = clickToBlockMode ? "📍 Click Road on Map..." : "📌 Click Map to Block";
   });
 
   map.on("click", (e) => {
     if (!clickToBlockMode) return;
     clickToBlockMode = false;
-    $("btnClickMapHazard").classList.remove("btn-red");
+    $("btnClickMapHazard").classList.remove("btn-primary");
     $("btnClickMapHazard").textContent = "📌 Click Map to Block";
-    triggerHazardAt("road_block", e.latlng.lat, e.latlng.lng);
+    placeHazardAt("road_block", e.latlng.lat, e.latlng.lng);
   });
 
   $("btnClearHazards").addEventListener("click", clearHazards);
+
+  if ($("dismissWarningBtn")) {
+    $("dismissWarningBtn").addEventListener("click", () => {
+      $("screenWarningToast")?.classList.remove("visible");
+    });
+  }
 
   // ---------------- SSE Status ----------------
   function updateEspPill(st) {

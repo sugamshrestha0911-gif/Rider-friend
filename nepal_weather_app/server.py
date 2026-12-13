@@ -76,6 +76,7 @@ class RiderRerouteReq(BaseModel):
     hazard_lon: float
     hazard_type: str = "road_block"
     hazard_radius_km: float = 2.0
+    hazards: list[dict[str, Any]] | None = None
     original_tail: list[list[float]] | None = None
     speak_alert: bool = True
     progress: float = 0.0
@@ -344,6 +345,7 @@ async def api_rider_reroute(req: RiderRerouteReq):
         hazard_radius_km=req.hazard_radius_km,
         dest_name=req.dest_name,
         original_tail=req.original_tail,
+        hazards=req.hazards,
     )
 
     near = weather_service.nearest_location(req.cur_lat, req.cur_lon)

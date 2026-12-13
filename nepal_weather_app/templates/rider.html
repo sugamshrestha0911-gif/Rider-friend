@@ -3,54 +3,67 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rider Direction &amp; Hazard Rerouting — Nepal</title>
+  <title>Pathao Rider Dispatch &amp; Hazard Rerouting — Nepal</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <a href="/" class="btn btn-sm">&larr; Weather Hub</a>
+      <div class="brand-icon">NP</div>
       <div>
         <h1>Rider Direction &amp; Live Hazard Rerouting</h1>
-        <span>{{ location_count }} Nepal Local Levels • OSRM + Google Maps + ESP32 OLED Corner</span>
+        <span>{{ location_count }} Nepal Local Levels • Proactive Blockage Avoidance &amp; OLED Sync</span>
       </div>
     </div>
     <div class="topbar-actions">
+      <nav class="nav-tabs">
+        <a href="/" class="nav-tab">Weather &amp; AQI</a>
+        <a href="/rider" class="nav-tab active">&#127949; Rider Direction</a>
+      </nav>
       <div class="esp-pill">
         <span class="dot" id="espDot"></span>
         <span id="espStatusText">ESP32: Checking...</span>
       </div>
       <label class="btn btn-sm" style="cursor:pointer;">
-        <input type="checkbox" id="realGpsToggle" style="accent-color:#38bdf8;" />
-        Follow Real Browser GPS
+        <input type="checkbox" id="realGpsToggle" style="accent-color:#e83434;" />
+        Follow Real GPS
       </label>
       <a href="https://www.google.com/maps" target="_blank" rel="noopener" class="btn btn-primary btn-sm" id="googleMapsLink">
-        &#128506; Open in Google Maps
+        &#128506; Google Maps
       </a>
     </div>
   </header>
 
   <div class="rider-shell">
-    <!-- Left Sidebar -->
+    <!-- Left Sidebar (Pathao Ride Style) -->
     <aside class="rider-sidebar">
       <!-- Route Planner -->
       <section class="rider-section">
         <h3>
-          <span>Route Planner</span>
-          <button class="btn btn-sm" id="useLiveGpsBtn" style="padding:4px 8px; font-size:0.74rem;">&#128205; Use Live GPS</button>
+          <span>Where To? (Route Planner)</span>
+          <button class="btn btn-sm" id="useLiveGpsBtn" style="padding:4px 9px; font-size:0.74rem;">&#128205; Live GPS</button>
         </h3>
-        <div style="display:flex; flex-direction:column; gap:9px;">
-          <div class="autocomplete-wrap">
-            <input type="text" id="startInput" class="input" placeholder="Starting Point (e.g. Kathmandu)" value="Kathmandu" autocomplete="off" />
-            <div class="autocomplete-list" id="startAutocomplete"></div>
+        <div class="route-inputs-wrap">
+          <div class="route-rail">
+            <span class="rail-dot-start"></span>
+            <span class="rail-line"></span>
+            <span class="rail-dot-end"></span>
           </div>
-          <div class="autocomplete-wrap">
-            <input type="text" id="endInput" class="input" placeholder="Ending Point (e.g. Pokhara)" value="Pokhara" autocomplete="off" />
-            <div class="autocomplete-list" id="endAutocomplete"></div>
+          <div style="flex:1; display:flex; flex-direction:column; gap:8px;">
+            <div class="autocomplete-wrap">
+              <input type="text" id="startInput" class="input" placeholder="Pickup / Start (e.g. Kathmandu)" value="Kathmandu" autocomplete="off" />
+              <div class="autocomplete-list" id="startAutocomplete"></div>
+            </div>
+            <div class="autocomplete-wrap">
+              <input type="text" id="endInput" class="input" placeholder="Drop-off / Destination (e.g. Pokhara)" value="Pokhara" autocomplete="off" />
+              <div class="autocomplete-list" id="endAutocomplete"></div>
+            </div>
           </div>
-          <button class="btn btn-primary" id="computeRouteBtn" style="justify-content:center;">&#128739; Compute Driving Route</button>
         </div>
+        <button class="btn btn-primary" id="computeRouteBtn" style="width:100%; justify-content:center; margin-top:10px;">
+          &#128739; Find Ride Route
+        </button>
         <div class="chip-row" style="margin-top:10px;" id="presetRoutes">
           <button class="chip" data-start="Kathmandu" data-end="Pokhara">KTM &rarr; Pokhara</button>
           <button class="chip" data-start="Kathmandu" data-end="Bharatpur">KTM &rarr; Chitwan</button>
@@ -62,32 +75,32 @@
       <!-- Live Ride Simulation -->
       <section class="rider-section">
         <h3>
-          <span>Live Ride Simulation</span>
-          <span id="routeSummaryText" style="color:var(--accent); font-size:0.78rem;">-- km • -- min</span>
+          <span>Live Ride Progress</span>
+          <span id="routeSummaryText" style="color:var(--pathao-red); font-size:0.78rem; font-weight:800;">-- km • -- min</span>
         </h3>
         <div style="display:flex; gap:8px; margin-bottom:10px;">
           <button class="btn btn-green" id="startRideBtn" style="flex:1; justify-content:center;">&#9654; Start Ride</button>
           <button class="btn" id="resetRideBtn">&#8634; Reset</button>
         </div>
-        <div style="display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; color:var(--muted);">
+        <div style="display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; color:var(--muted); font-weight:600;">
           <span>Sim Speed: <strong id="speedLabel" style="color:var(--text);">6x</strong></span>
-          <input type="range" id="speedSlider" min="1" max="25" value="6" style="width:180px; accent-color:#38bdf8;" />
+          <input type="range" id="speedSlider" min="1" max="25" value="6" style="width:185px; accent-color:#e83434;" />
         </div>
         <div class="progress-track">
           <div class="progress-fill" id="rideProgressBar"></div>
         </div>
-        <div style="display:flex; justify-content:space-between; font-size:0.76rem; color:var(--muted); margin-top:5px;">
+        <div style="display:flex; justify-content:space-between; font-size:0.76rem; color:var(--muted); font-weight:600; margin-top:6px;">
           <span id="rideProgressPct">0% completed</span>
           <span id="rideRemainingText">-- km left</span>
         </div>
       </section>
 
-      <!-- Hazard Simulation Controls -->
+      <!-- Road Blockage & Hazard Controls -->
       <section class="rider-section">
         <h3>
-          <span>Hazard Simulation</span>
+          <span>Road Blockage &amp; Hazards</span>
           <label style="font-size:0.72rem; text-transform:none; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="speakHazardToggle" checked style="accent-color:#22c55e;" />
+            <input type="checkbox" id="speakHazardToggle" checked style="accent-color:#16a34a;" />
             Speak Alert
           </label>
         </h3>
@@ -102,11 +115,21 @@
         </div>
       </section>
 
+      <!-- Alternative / Turn-by-Turn Directions -->
+      <section class="rider-section" id="altDirectionsCard">
+        <h3>
+          <span id="altDirHeaderLabel">Turn-by-Turn Directions</span>
+        </h3>
+        <div class="alt-directions-list" id="altDirectionsList">
+          <div style="font-size:0.8rem; color:var(--muted);">Compute a route to see turn directions.</div>
+        </div>
+      </section>
+
       <!-- Cities Passed Log -->
       <section class="rider-section" style="flex:1;">
         <h3>
           <span>Cities Passed (OLED Corner Sync)</span>
-          <span id="citiesPassedCount" style="color:var(--accent);">0</span>
+          <span id="citiesPassedCount" style="color:var(--pathao-red);">0</span>
         </h3>
         <div class="cities-passed-list" id="citiesPassedList">
           <div style="font-size:0.8rem; color:var(--muted);">Start Ride to stream live city weather &amp; AQI to the map corner and ESP32 OLED.</div>
@@ -118,9 +141,19 @@
     <main class="map-wrap">
       <div id="riderMap"></div>
 
+      <!-- Screen Warning Notification Toast (slides in on blockage & approach) -->
+      <div class="screen-warning-toast" id="screenWarningToast" role="alert" aria-live="assertive">
+        <span class="warn-badge" id="screenWarningBadge">WARNING</span>
+        <div style="flex:1; min-width:0;">
+          <div class="warn-title" id="screenWarningTitle">Road Blockage Ahead</div>
+          <div class="warn-body" id="screenWarningBody">Calculating alternative route before blockage...</div>
+        </div>
+        <button class="warn-close" id="dismissWarningBtn" title="Dismiss">&times;</button>
+      </div>
+
       <!-- Corner Weather Overlay (mirrors ESP32 OLED top-right box) -->
       <div class="corner-weather-overlay" id="cornerWeatherOverlay">
-        <div style="font-size:0.7rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted);">
+        <div style="font-size:0.68rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); font-weight:700;">
           Passing City • OLED Corner
         </div>
         <div class="cw-city" id="cwCity">Kathmandu</div>
@@ -131,14 +164,14 @@
           </div>
           <span class="cw-aqi" id="cwAqi" style="background:#22c55e;">AQI --</span>
         </div>
-        <div style="font-size:0.76rem; color:var(--muted); margin-top:4px;" id="cwCondition">Waiting for route...</div>
+        <div style="font-size:0.76rem; color:var(--muted); margin-top:4px; font-weight:600;" id="cwCondition">Waiting for route...</div>
       </div>
 
       <!-- Bottom-Left Turn-by-Turn HUD -->
       <div class="nav-hud-overlay">
         <div class="nav-hud-arrow" id="hudArrow">&#8593;</div>
         <div style="flex:1; min-width:0;">
-          <div style="font-size:0.78rem; color:var(--muted); display:flex; align-items:center;">
+          <div style="font-size:0.78rem; color:#cbd5e1; display:flex; align-items:center;">
             <span class="alt-badge" id="hudAltBadge" style="display:none;">ALT</span>
             <span id="hudDestEta">&gt; Pokhara • -- km • -- min</span>
           </div>
