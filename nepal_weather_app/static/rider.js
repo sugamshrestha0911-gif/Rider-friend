@@ -20,8 +20,9 @@
     arrive: "🏁",
   };
 
-  const HAZARD_RADIUS_KM = 2.2;
-  const APPROACH_TRIGGER_KM = 6.0; // Trigger diversion well BEFORE the 2.2 km blockage circle
+  const HAZARD_RADIUS_KM = 1.2; // Safety zone radius around each hazard
+  const REROUTE_TRIGGER_KM = 2.0; // Trigger alternative route when <= 2 KM ahead on current route
+  const MAX_REROUTE_ATTEMPTS = 4;
   const TICK_MS = 140;
 
   const $ = (id) => document.getElementById(id);
@@ -122,9 +123,9 @@
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
-  function pointToSegmentKm(latP, lonP, latA, lonA, latB, lonB) {
+  function projectPointToSegmentKm(latP, lonP, latA, lonA, latB, lonB) {
     const ky = 111.32;
-    const kx = 111.32 * Math.cos((latP * Math.PI) / 180);
+    const kx = 111.32 * Math.cos((latP * Math.PI) / 180) || 1e-6;
     const ax = (lonA - lonP) * kx;
     const ay = (latA - latP) * ky;
     const bx = (lonB - lonP) * kx;
@@ -132,11 +133,70 @@
     const dx = bx - ax;
     const dy = by - ay;
     const lenSq = dx * dx + dy * dy;
-    if (lenSq <= 1e-12) return Math.hypot(ax, ay);
+    if (lenSq <= 1e-12) return { distKm: Math.hypot(ax, ay), t: 0 };
     let t = (-(ax * dx + ay * dy)) / lenSq;
     if (t < 0) t = 0;
     else if (t > 1) t = 1;
-    return Math.hypot(ax + t * dx, ay + t * dy);
+    return { distKm: Math.hypot(ax + t * dx, ay + t * dy), t };
+  }
+
+  function pointToSegmentKm(latP, lonP, latA, lonA, latB, lonB) {
+    return projectPointToSegmentKm(latP, lonP, latA, lonA, latB, lonB).distKm;
+  }
+
+  function getCurrentRiderPosition() {
+    return [currentPos[0], currentPos[1]];
+  }
+
+  function getActiveHazards() {
+    return activeHazards;
+  }
+
+  function getHazardSafetyZone(hazard) {
+    return {
+      lat: hazard.lat,
+      lon: hazard.lon,
+      radius_km: hazard.radiusKm,
+      type: hazard.type,
+    };
+  }
+
+  function isHazardAheadOnRoute(riderDistKm, riderIdx, hazard, coords, cumDists) {
+    if (!coords || coords.length < 2 || riderIdx >= coords.length - 1) {
+      return { ahead: false, roadDistanceKm: Infinity, hazardRoadKm: Infinity, hitIdx: -1 };
+    }
+
+    const riderPt = interpolateAtDist(coords, cumDists, riderDistKm).pos;
+    for (let i = riderIdx; i < coords.length - 1; i++) {
+      const segEndKm = cumDists[i + 1] ?? riderDistKm;
+      const isFirst = i === riderIdx;
+      const segA = isFirst ? riderPt : coords[i];
+      const segStartKm = isFirst ? riderDistKm : (cumDists[i] ?? 0);
+      const segLen = Math.max(0, segEndKm - segStartKm);
+
+      const { distKm, t } = projectPointToSegmentKm(
+        hazard.lat, hazard.lon,
+        segA[0], segA[1],
+        coords[i + 1][0], coords[i + 1][1]
+      );
+
+      // On the current segment, if closest point is behind rider (t === 0) and not directly on rider, skip
+      if (isFirst && t <= 0 && segLen > 1e-6 && distKm > 0.05) {
+        continue;
+      }
+
+      if (distKm <= hazard.radiusKm) {
+        const hazardRoadKm = segStartKm + t * segLen;
+        const roadDistanceKm = Math.max(0, hazardRoadKm - riderDistKm);
+        return { ahead: true, roadDistanceKm, hazardRoadKm, hitIdx: i };
+      }
+    }
+
+    return { ahead: false, roadDistanceKm: Infinity, hazardRoadKm: Infinity, hitIdx: -1 };
+  }
+
+  function calculateRoadDistance(riderDistKm, riderIdx, hazard, coords, cumDists) {
+    return isHazardAheadOnRoute(riderDistKm, riderIdx, hazard, coords, cumDists).roadDistanceKm;
   }
 
   function computeCumDist(coords) {
@@ -170,44 +230,6 @@
     const lat = coords[lo][0] + (coords[hi][0] - coords[lo][0]) * t;
     const lon = coords[lo][1] + (coords[hi][1] - coords[lo][1]) * t;
     return { pos: [lat, lon], index: lo };
-  }
-
-  function analyzeHazardOnRoute(coords, cumDists, fromIdx, hLat, hLon, radiusKm) {
-    if (!coords || coords.length < 2 || fromIdx >= coords.length - 1) {
-      return { affectsRoute: false, minSegmentDist: 1e9, firstHitIdx: -1, diversionIdx: fromIdx };
-    }
-
-    let minSegDist = 1e9;
-    let firstHitIdx = -1;
-    for (let i = fromIdx; i < coords.length - 1; i++) {
-      const d = pointToSegmentKm(hLat, hLon, coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
-      if (d < minSegDist) minSegDist = d;
-      if (firstHitIdx === -1 && d <= radiusKm + 1.5) {
-        firstHitIdx = i;
-      }
-    }
-
-    const affectsRoute = firstHitIdx !== -1;
-    let diversionIdx = fromIdx;
-    if (affectsRoute) {
-      // Walk backward from firstHitIdx until we are safely outside APPROACH_TRIGGER_KM
-      diversionIdx = fromIdx;
-      for (let i = firstHitIdx; i >= fromIdx; i--) {
-        const dPt = haversineKm(coords[i][0], coords[i][1], hLat, hLon);
-        if (dPt >= APPROACH_TRIGGER_KM) {
-          diversionIdx = i;
-          break;
-        }
-      }
-    }
-
-    return {
-      affectsRoute,
-      minSegmentDist,
-      firstHitIdx,
-      diversionIdx,
-      distAlongToDiversionKm: Math.max(0, (cumDists[diversionIdx] || 0) - (cumDists[fromIdx] || 0)),
-    };
   }
 
   // ---------------- Screen Warning Notifications & UI Updates ----------------
@@ -537,6 +559,31 @@
     }
   }
 
+  function applyComputedRoute(data) {
+    if (!data || !data.coords?.length) return;
+    pauseRide();
+    rerouteInFlightCount = 0;
+    isHoldingForReroute = false;
+    routeGeneration++;
+    clearHazardLayers();
+
+    primaryRouteBackup = data;
+    startLoc = data.start;
+    endLoc = data.end;
+    if ($("startInput")) $("startInput").value = startLoc.name;
+    if ($("endInput")) $("endInput").value = endLoc.name;
+    initialTripKm = data.distance_km || 1;
+    completedKmBeforeReroute = 0;
+    simDistKm = 0;
+    simIndex = 0;
+    lastSyncedCity = "";
+    passedCities = [];
+    renderCitiesPassed();
+    drawRouteOnMap(data, false);
+    if (data.current_weather) updateCornerWeather(data.current_weather);
+    updateHudAtDistance(0, true);
+  }
+
   // ---------------- Route Computation & Rerouting ----------------
   async function computeRoute() {
     pauseRide();
@@ -568,19 +615,7 @@
     const data = await r.json();
     if (gen !== routeGeneration) return;
 
-    primaryRouteBackup = data;
-    startLoc = data.start;
-    endLoc = data.end;
-    initialTripKm = data.distance_km || 1;
-    completedKmBeforeReroute = 0;
-    simDistKm = 0;
-    simIndex = 0;
-    lastSyncedCity = "";
-    passedCities = [];
-    renderCitiesPassed();
-    drawRouteOnMap(data, false);
-    if (data.current_weather) updateCornerWeather(data.current_weather);
-    updateHudAtDistance(0, true);
+    applyComputedRoute(data);
   }
 
   function serializeActiveHazards() {
@@ -592,7 +627,7 @@
     }));
   }
 
-  async function fetchRerouteForHazard(hazard, fromLat, fromLon, tailCoords, speakAlert) {
+  async function fetchRerouteForHazard(hazard, fromLat, fromLon, tailCoords, speakAlert, attempt = 1) {
     const doneKm = (cumDistances[simIndex] || 0);
     const overallTotal = Math.max(initialTripKm, completedKmBeforeReroute + totalRouteKm, 1);
     const pct = Math.min(99, ((completedKmBeforeReroute + doneKm) / overallTotal) * 100);
@@ -614,10 +649,19 @@
         original_tail: tailCoords,
         speak_alert: speakAlert,
         progress: pct,
+        attempt,
       }),
     });
     if (!r.ok) return null;
     return await r.json();
+  }
+
+  async function calculateAlternativeRoute(riderPos, _destination, _avoidanceZone, hazard, tailCoords, speakAlert) {
+    return await fetchRerouteForHazard(hazard, riderPos[0], riderPos[1], tailCoords, speakAlert, 1);
+  }
+
+  async function calculateAnotherAlternativeRoute(riderPos, _destination, _avoidanceZone, hazard, tailCoords, attempt) {
+    return await fetchRerouteForHazard(hazard, riderPos[0], riderPos[1], tailCoords, false, attempt);
   }
 
   function applyAltRoute(altData, hazard, junctionPos, tailCoords) {
@@ -636,81 +680,100 @@
     drawRouteOnMap(altData, true, tailCoords);
     simDistKm = 0;
     simIndex = 0;
-    hazard.state = "bypassed";
 
-    // Re-evaluate every active hazard against the new route so ALL cleared zones stay avoided
-    const altCum = computeCumDist(altData.coords);
+    // Re-evaluate every active hazard against the new current_route
     activeHazards.forEach((h) => {
-      if (routeClearsHazard(altData.coords, h, 1.02)) {
-        h.state = "bypassed";
-      } else {
-        const chk = analyzeHazardOnRoute(altData.coords, altCum, 0, h.lat, h.lon, h.radiusKm);
-        h.state = "monitoring";
-        h.diversionIdx = chk.diversionIdx;
-        h.precomputedAlt = null;
-      }
+      const check = isHazardAheadOnRoute(0, 0, h, altData.coords, cumDistances);
+      h.state = check.ahead ? "monitoring" : "bypassed";
     });
 
-    const firstStep = altData.steps?.[0]?.instruction || `Take alternative route to ${endLoc.name}`;
+    const firstStep = altData.steps?.[0]?.instruction || `Take fastest safe route to ${endLoc.name}`;
     showScreenWarning(
       "green",
-      `⚠️ ${hazard.label} Bypassed — Alternative Direction Active`,
+      `⚠️ ${hazard.label} Bypassed — Fastest Safe Route Active`,
       `${firstStep} (${altData.distance_km} km • ${altData.duration_min} min)`,
-      "ALT ROUTE"
+      "FASTEST ALT"
+    );
+    window.SawariSound?.playChime(`Fastest safe route ready to ${endLoc.name}.`);
+    window.SawariChat?.pushAlert(
+      "success",
+      `✅ ${hazard.label} bypassed! Fastest safe route to ${endLoc.name}: ${altData.distance_km} km (~${altData.duration_min} min).`
     );
 
     if (altData.current_weather) updateCornerWeather(altData.current_weather);
     updateHudAtDistance(0, true, hazard.label);
   }
 
-  function routeClearsHazard(coords, hazard, minFactor = 1.1) {
-    if (!coords || coords.length < 2) return false;
+  function routeIntersectsHazardZone(coords, hazard, minFactor = 1.0) {
+    if (!coords || coords.length < 2) return true;
     for (let i = 0; i < coords.length - 1; i++) {
       const d = pointToSegmentKm(
         hazard.lat, hazard.lon,
         coords[i][0], coords[i][1],
         coords[i + 1][0], coords[i + 1][1]
       );
-      if (d < hazard.radiusKm * minFactor) return false;
+      if (d < hazard.radiusKm * minFactor) return true;
     }
-    return true;
+    return false;
   }
 
-  function routeClearsAllHazards(coords, minFactor = 1.05) {
-    return activeHazards.every((h) => routeClearsHazard(coords, h, minFactor));
+  function routeIntersectsAnyActiveHazardZone(coords, minFactor = 1.0) {
+    return getActiveHazards().some((h) => routeIntersectsHazardZone(coords, h, minFactor));
   }
 
-  async function activateDiversionNow(hazard, holdPos) {
-    if (hazard.state === "bypassed" || hazard.state === "rerouting") return;
+  function stopSimulationWithNoSafeRoute(hazard) {
+    pauseRide();
+    isHoldingForReroute = false;
+    rerouteInFlightCount = 0;
+    showScreenWarning(
+      "red",
+      "No safe alternative route found",
+      `All available routes near ${hazard.label.toLowerCase()} intersect active hazard zones. Simulation stopped.`,
+      "STOPPED"
+    );
+    $("hudInstruction").textContent = "No safe alternative route found";
+    window.SawariSound?.playBlockedAlarm("No safe alternative route found. Simulation stopped.");
+    window.SawariSound?.triggerDeviceAlert("blocked", "No safe alternative route found. Simulation stopped.");
+    window.SawariChat?.pushAlert("danger", `⛔ No safe alternative route found near ${hazard.label}. Simulation stopped.`);
+    syncRiderToBackend(
+      currentPos[0],
+      currentPos[1],
+      simDistKm,
+      totalRouteKm,
+      { maneuver: "reroute", instruction: "No safe alternative route found" },
+      findCityAtProgress(currentPos[0], currentPos[1]),
+      "NO SAFE ROUTE",
+      true
+    );
+  }
+
+  async function handleHazardEncounter(hazard, holdPos, resumeAfterReroute = true) {
+    if (isHoldingForReroute || hazard.state === "rerouting") return;
     const gen = routeGeneration;
-    const pos = holdPos || currentPos;
+    const pos = holdPos || getCurrentRiderPosition();
     const tail = routeCoords.slice(simIndex);
+    const speakAlert = Boolean($("speakHazardToggle")?.checked);
 
-    // If precomputed alternative starts close to our current position AND strictly clears ALL hazards, switch instantaneously!
-    if (hazard.precomputedAlt && hazard.precomputedAlt.coords?.length) {
-      const altStart = hazard.precomputedAlt.coords[0];
-      if (
-        haversineKm(pos[0], pos[1], altStart[0], altStart[1]) <= 1.2 &&
-        routeClearsAllHazards(hazard.precomputedAlt.coords, 1.05)
-      ) {
-        applyAltRoute(hazard.precomputedAlt, hazard, pos, tail);
-        if ($("speakHazardToggle")?.checked) {
-          syncRiderToBackend(pos[0], pos[1], 0, totalRouteKm, findStepAtDistance(0), findCityAtProgress(pos[0], pos[1]), hazard.label, true);
-        }
-        return;
-      }
-    }
-
-    // Hold rider safely BEFORE the blockage while computing alternative route
+    // PAUSE rider_simulation
+    pauseRide();
     hazard.state = "rerouting";
     rerouteInFlightCount++;
     isHoldingForReroute = true;
 
+    const avoidanceZone = getHazardSafetyZone(hazard);
+
     showScreenWarning(
       "red",
-      `⚠️ ${hazard.label} Ahead! Redirecting Route`,
-      `Calculating safe alternative route around ${hazard.label.toLowerCase()}...`,
-      "WARNING"
+      `⚠️ ${hazard.label} Ahead (<= ${REROUTE_TRIGGER_KM.toFixed(0)} km)!`,
+      `Simulation paused. Calculating safe alternative route avoiding ${hazard.label.toLowerCase()}...`,
+      "PAUSED"
+    );
+    window.SawariSound?.playHazardBeep(
+      `Warning! ${hazard.label.toLowerCase()} detected ahead. Calculating fastest safe route.`
+    );
+    window.SawariChat?.pushAlert(
+      "danger",
+      `🚨 ${hazard.label} detected within 2 km ahead! Paused simulation & searching fastest safe detour...`
     );
 
     // Push immediate warning notification to ESP32 OLED screen
@@ -726,36 +789,74 @@
     );
 
     try {
-      const altData = await fetchRerouteForHazard(
+      let attempt = 1;
+      let alternativeRoute = await calculateAlternativeRoute(
+        pos,
+        endLoc,
+        avoidanceZone,
         hazard,
-        pos[0],
-        pos[1],
         tail,
-        Boolean($("speakHazardToggle")?.checked)
+        speakAlert
       );
-      if (gen !== routeGeneration) return;
-      if (altData && altData.coords?.length) {
-        applyAltRoute(altData, hazard, pos, tail);
-      } else {
-        hazard.state = "monitoring";
-        pauseRide();
+
+      // WHILE alternative_route INTERSECTS any_active_hazard_zone
+      while (
+        gen === routeGeneration &&
+        (!alternativeRoute ||
+          alternativeRoute.ok === false ||
+          !alternativeRoute.coords?.length ||
+          routeIntersectsAnyActiveHazardZone(alternativeRoute.coords, 1.0))
+      ) {
+        if (alternativeRoute?.trapped) {
+          alternativeRoute = null;
+          break;
+        }
+        attempt += 1;
+        if (attempt > MAX_REROUTE_ATTEMPTS) {
+          alternativeRoute = null;
+          break;
+        }
         showScreenWarning(
-          "red",
-          `⛔ Stopped Before ${hazard.label}`,
-          "Could not fetch alternative route right now. Ride paused safely before blockage.",
-          "STOPPED"
+          "amber",
+          `🔄 Searching Another Alternative Route (${attempt}/${MAX_REROUTE_ATTEMPTS})`,
+          `Candidate route intersected an active hazard zone. Trying wider detour...`,
+          "REROUTING"
         );
+        alternativeRoute = await calculateAnotherAlternativeRoute(
+          pos,
+          endLoc,
+          avoidanceZone,
+          hazard,
+          tail,
+          attempt
+        );
+      }
+
+      if (gen !== routeGeneration) return;
+
+      if (
+        !alternativeRoute ||
+        alternativeRoute.ok === false ||
+        !alternativeRoute.coords?.length ||
+        routeIntersectsAnyActiveHazardZone(alternativeRoute.coords, 1.0)
+      ) {
+        hazard.state = "monitoring";
+        stopSimulationWithNoSafeRoute(hazard);
+        return;
+      }
+
+      // current_route = alternative_route; UPDATE map_with_new_route; RESUME rider_simulation
+      applyAltRoute(alternativeRoute, hazard, pos, tail);
+      rerouteInFlightCount = Math.max(0, rerouteInFlightCount - 1);
+      isHoldingForReroute = rerouteInFlightCount > 0;
+
+      if (resumeAfterReroute && !isHoldingForReroute) {
+        startRide();
       }
     } catch (_) {
       if (gen === routeGeneration) {
         hazard.state = "monitoring";
-        pauseRide();
-        showScreenWarning(
-          "red",
-          `⛔ Stopped Before ${hazard.label}`,
-          "Reroute request failed. Ride paused safely before blockage.",
-          "STOPPED"
-        );
+        stopSimulationWithNoSafeRoute(hazard);
       }
     } finally {
       if (gen === routeGeneration) {
@@ -785,9 +886,7 @@
       }),
     }).addTo(map);
 
-    const analysis = analyzeHazardOnRoute(routeCoords, cumDistances, simIndex, hLat, hLon, HAZARD_RADIUS_KM);
     const directDistKm = haversineKm(currentPos[0], currentPos[1], hLat, hLon);
-
     const hazard = {
       id: ++hazardSeq,
       type: hazardType,
@@ -797,18 +896,17 @@
       radiusKm: HAZARD_RADIUS_KM,
       circle,
       marker,
-      state: analysis.affectsRoute ? "monitoring" : "off_route",
-      diversionIdx: analysis.diversionIdx,
-      precomputedAlt: null,
-      isPrecomputing: false,
+      state: "monitoring",
     };
     activeHazards.push(hazard);
 
-    if (!analysis.affectsRoute && directDistKm > APPROACH_TRIGGER_KM) {
+    const check = isHazardAheadOnRoute(simDistKm, simIndex, hazard, routeCoords, cumDistances);
+    if (!check.ahead) {
+      hazard.state = "off_route";
       showScreenWarning(
         "amber",
         `📌 ${label} Marked on Map`,
-        `Placed ${directDistKm.toFixed(1)} km away (off current route). Future reroutes will avoid this zone.`,
+        `Placed ${directDistKm.toFixed(1)} km away (off current route). Active hazard zones will be avoided.`,
         "MAP BLOCK"
       );
       return;
@@ -826,8 +924,25 @@
       true
     );
 
-    // Redirect immediately as soon as we know there is a hazard ahead on the route (or nearby)
-    await activateDiversionNow(hazard, currentPos);
+    if (simPlaying && check.roadDistanceKm <= REROUTE_TRIGGER_KM) {
+      await handleHazardEncounter(hazard, getCurrentRiderPosition(), true);
+      return;
+    }
+
+    showScreenWarning(
+      "amber",
+      `⚠️ ${label} Ahead (${check.roadDistanceKm.toFixed(1)} km)`,
+      simPlaying
+        ? `Monitoring hazard on current route. Reroute triggers at ${REROUTE_TRIGGER_KM.toFixed(1)} km.`
+        : `Click Start Ride to simulate; reroute triggers at ${REROUTE_TRIGGER_KM.toFixed(1)} km before hazard.`,
+      "HAZARD AHEAD"
+    );
+    window.SawariSound?.playHazardBeep();
+    window.SawariSound?.triggerDeviceAlert("hazard", `Alert! ${label.toLowerCase()} reported ${Math.round(check.roadDistanceKm)} kilometers ahead.`);
+    window.SawariChat?.pushAlert(
+      "warning",
+      `⚠️ ${label} detected ${check.roadDistanceKm.toFixed(1)} km ahead on your route. Reroute will trigger at 2.0 km.`
+    );
   }
 
   function triggerHazardAhead(hazardType) {
@@ -851,9 +966,24 @@
     }
   }
 
+  function finishRideAtDestination(maxKm) {
+    pauseRide();
+    updateHudAtDistance(maxKm, true, "ARRIVED");
+    showScreenWarning(
+      "green",
+      "Destination reached successfully",
+      `Arrived at ${endLoc.name} (${initialTripKm.toFixed(1)} km trip completed).`,
+      "ARRIVED"
+    );
+    $("hudInstruction").textContent = "Destination reached successfully";
+    window.SawariSound?.playChime(`Destination ${endLoc.name} reached successfully.`);
+    window.SawariSound?.triggerDeviceAlert("chime", `Destination ${endLoc.name} reached successfully.`);
+    window.SawariChat?.pushAlert("success", `🏁 Destination reached successfully: ${endLoc.name}.`);
+  }
+
   // ---------------- Glitch-Free Distance-Based Ride Loop ----------------
   function startRide() {
-    if (!routeCoords.length) return;
+    if (!routeCoords.length || isHoldingForReroute) return;
     const maxRouteKm = cumDistances[cumDistances.length - 1] || 0;
     if (simDistKm >= maxRouteKm - 0.05) {
       simDistKm = 0;
@@ -865,49 +995,52 @@
     $("startRideBtn").classList.remove("btn-green");
     $("startRideBtn").classList.add("btn-primary");
 
-    clearInterval(simTimer);
-    simTimer = setInterval(() => {
+    const simTick = () => {
       if (!simPlaying || isHoldingForReroute || !routeCoords.length) return;
 
-      const speed = parseInt($("speedSlider").value, 10) || 6;
-      // Smooth distance step: 0.06 km * speed per 140ms tick
-      const stepKm = Math.max(0.05, speed * 0.065);
       const maxKm = cumDistances[cumDistances.length - 1] || 0;
-      let nextDistKm = Math.min(maxKm, simDistKm + stepKm);
+      if (simDistKm >= maxKm - 0.01) {
+        finishRideAtDestination(maxKm);
+        return;
+      }
 
-      // PROXIMITY GUARD: Check BEFORE advancing so rider NEVER crosses into any un-bypassed hazard
-      const { pos: nextPos, index: nextIdx } = interpolateAtDist(routeCoords, cumDistances, nextDistKm);
-      for (const h of activeHazards) {
-        if (h.state === "bypassed" || h.state === "rerouting") continue;
+      const riderPos = getCurrentRiderPosition();
+      const hazards = getActiveHazards();
 
-        const dCur = haversineKm(currentPos[0], currentPos[1], h.lat, h.lon);
-        const dNext = haversineKm(nextPos[0], nextPos[1], h.lat, h.lon);
-        const segDist = pointToSegmentKm(h.lat, h.lon, currentPos[0], currentPos[1], nextPos[0], nextPos[1]);
-        const isOnRoute = h.state === "monitoring";
-        const divKm = isOnRoute ? (cumDistances[h.diversionIdx] ?? maxKm) : maxKm;
+      // Check every active hazard ahead on current_route before advancing
+      for (const hazard of hazards) {
+        const info = isHazardAheadOnRoute(simDistKm, simIndex, hazard, routeCoords, cumDistances);
+        if (info.ahead && info.roadDistanceKm <= REROUTE_TRIGGER_KM) {
+          handleHazardEncounter(hazard, riderPos, true);
+          return;
+        }
+      }
 
-        if (
-          dCur <= APPROACH_TRIGGER_KM ||
-          dNext <= APPROACH_TRIGGER_KM ||
-          segDist <= APPROACH_TRIGGER_KM ||
-          (isOnRoute && (nextIdx >= h.diversionIdx || nextDistKm >= divKm))
-        ) {
-          // Stay strictly outside APPROACH_TRIGGER_KM before the blockage and divert immediately
-          const safeKm = isOnRoute ? Math.max(simDistKm, Math.min(divKm, nextDistKm)) : simDistKm;
-          const safePt = interpolateAtDist(routeCoords, cumDistances, safeKm);
-          updateHudAtDistance(safeKm, false);
-          activateDiversionNow(h, safePt.pos);
+      const speed = parseInt($("speedSlider").value, 10) || 6;
+      // Smooth distance step: 0.065 km * speed per 140ms tick
+      const stepKm = Math.max(0.05, speed * 0.065);
+      const nextDistKm = Math.min(maxKm, simDistKm + stepKm);
+
+      // Guard next step so rider stops cleanly at <= 2 KM before any hazard ahead
+      for (const hazard of hazards) {
+        const info = isHazardAheadOnRoute(simDistKm, simIndex, hazard, routeCoords, cumDistances);
+        if (!info.ahead) continue;
+
+        const distAtNext = info.hazardRoadKm - nextDistKm;
+        if (distAtNext <= REROUTE_TRIGGER_KM) {
+          const triggerDistKm = Math.max(simDistKm, Math.min(nextDistKm, info.hazardRoadKm - REROUTE_TRIGGER_KM));
+          updateHudAtDistance(triggerDistKm, false);
+          handleHazardEncounter(hazard, getCurrentRiderPosition(), true);
           return;
         }
 
-        // Update live approach countdown in warning banner while getting closer
-        if (isOnRoute && dNext <= 16.0) {
+        if (info.roadDistanceKm <= 16.0) {
           const banner = $("hazardAlertBanner");
           if (banner && banner.classList.contains("active")) {
-            banner.textContent = `⚠️ ${h.label} in ${dNext.toFixed(1)} km — Alternative direction triggers at ${APPROACH_TRIGGER_KM.toFixed(1)} km`;
+            banner.textContent = `⚠️ ${hazard.label} in ${distAtNext.toFixed(1)} km — Alternative route triggers at ${REROUTE_TRIGGER_KM.toFixed(1)} km`;
           }
           if ($("screenWarningToast")?.classList.contains("visible") && $("screenWarningToast")?.classList.contains("warn-amber")) {
-            $("screenWarningTitle").textContent = `⚠️ ${h.label} Approaching (${dNext.toFixed(1)} km)`;
+            $("screenWarningTitle").textContent = `⚠️ ${hazard.label} Ahead (${distAtNext.toFixed(1)} km)`;
           }
         }
       }
@@ -915,10 +1048,15 @@
       updateHudAtDistance(nextDistKm, false);
 
       if (nextDistKm >= maxKm - 0.01) {
-        pauseRide();
-        updateHudAtDistance(maxKm, true);
+        finishRideAtDestination(maxKm);
       }
-    }, TICK_MS);
+    };
+
+    clearInterval(simTimer);
+    simTick();
+    if (simPlaying) {
+      simTimer = setInterval(simTick, TICK_MS);
+    }
   }
 
   function pauseRide() {
@@ -1022,35 +1160,57 @@
   });
 
   $("useLiveGpsBtn").addEventListener("click", () => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition((pos) => {
-      startLoc = { name: "Live GPS", lat: pos.coords.latitude, lon: pos.coords.longitude };
-      $("startInput").value = `${startLoc.lat.toFixed(4)}, ${startLoc.lon.toFixed(4)}`;
-      computeRoute();
-    });
+    if (!navigator.geolocation) {
+      showScreenWarning("amber", "GPS Unavailable", "This browser does not support geolocation.", "GPS");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        startLoc = { name: "Live GPS", lat: pos.coords.latitude, lon: pos.coords.longitude };
+        $("startInput").value = `${startLoc.lat.toFixed(4)}, ${startLoc.lon.toFixed(4)}`;
+        computeRoute();
+      },
+      (err) => {
+        const msg = err.code === 1
+          ? "Location permission denied. Note: mobile browsers require HTTPS or localhost for GPS."
+          : "Could not read GPS location right now.";
+        showScreenWarning("amber", "Live GPS Blocked", msg, "GPS");
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
   });
 
   $("realGpsToggle").addEventListener("change", (ev) => {
     if (ev.target.checked && navigator.geolocation) {
       pauseRide();
-      gpsWatchId = navigator.geolocation.watchPosition((pos) => {
-        const lat = pos.coords.latitude;
-        const lon = pos.coords.longitude;
-        currentPos = [lat, lon];
-        if (riderMarker) riderMarker.setLatLng(currentPos);
-        map.panTo(currentPos);
-        updateGoogleMapsLink(lat, lon);
+      gpsWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          currentPos = [lat, lon];
+          if (riderMarker) riderMarker.setLatLng(currentPos);
+          map.panTo(currentPos);
+          updateGoogleMapsLink(lat, lon);
 
-        for (const h of activeHazards) {
-          if (h.state === "monitoring" && haversineKm(lat, lon, h.lat, h.lon) <= APPROACH_TRIGGER_KM) {
-            activateDiversionNow(h, currentPos);
-            break;
+          for (const h of getActiveHazards()) {
+            if (haversineKm(lat, lon, h.lat, h.lon) <= REROUTE_TRIGGER_KM && routeIntersectsHazardZone(routeCoords, h, 1.0)) {
+              handleHazardEncounter(h, currentPos, false);
+              break;
+            }
           }
-        }
 
-        const remKm = haversineKm(lat, lon, endLoc.lat, endLoc.lon);
-        syncRiderToBackend(lat, lon, Math.max(0, totalRouteKm - remKm), Math.max(totalRouteKm, remKm), { maneuver: "straight", instruction: `Head to ${endLoc.name}` }, "", "", false);
-      }, null, { enableHighAccuracy: true });
+          const remKm = haversineKm(lat, lon, endLoc.lat, endLoc.lon);
+          syncRiderToBackend(lat, lon, Math.max(0, totalRouteKm - remKm), Math.max(totalRouteKm, remKm), { maneuver: "straight", instruction: `Head to ${endLoc.name}` }, "", "", false);
+        },
+        (err) => {
+          ev.target.checked = false;
+          const msg = err.code === 1
+            ? "GPS permission denied (mobile phones require HTTPS or localhost for live GPS)."
+            : "Live GPS unavailable.";
+          showScreenWarning("amber", "Live GPS Unavailable", msg, "GPS");
+        },
+        { enableHighAccuracy: true }
+      );
     } else if (gpsWatchId !== null) {
       navigator.geolocation.clearWatch(gpsWatchId);
       gpsWatchId = null;
@@ -1145,6 +1305,22 @@
 
   fetch("/api/esp32/status").then((r) => r.json()).then(updateEspPill).catch(() => {});
 
+  // Expose hooks for Rider Chatbot
+  window.SawariRider = {
+    getLocations: () => ({ startLoc, endLoc }),
+    applyComputedRoute,
+    startRide,
+    pauseRide,
+    resetRide,
+    triggerHazardAhead,
+    clearHazards,
+  };
+
+  // Keep Leaflet map sized cleanly on mobile rotation / viewport resize
+  const refreshMapSize = () => setTimeout(() => map.invalidateSize(), 180);
+  window.addEventListener("resize", refreshMapSize);
+  window.addEventListener("orientationchange", refreshMapSize);
+
   // Load default Kathmandu -> Pokhara route on open
-  computeRoute();
+  computeRoute().then(refreshMapSize);
 })();

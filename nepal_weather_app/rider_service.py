@@ -174,7 +174,8 @@ class RiderService:
         # Convert GeoJSON [lon, lat] -> Leaflet [lat, lon]
         coords = [[round(float(c[1]), 6), round(float(c[0]), 6)] for c in raw_coords]
         dist_km = round(float(route_obj.get("distance", 0.0)) / 1000.0, 2)
-        dur_min = max(1, int(round(float(route_obj.get("duration", 0.0)) / 60.0)))
+        duration_sec = round(float(route_obj.get("duration", 0.0)), 1)
+        dur_min = max(1, int(round(duration_sec / 60.0)))
         cum = _cumulative_distances(coords)
         total_geo_km = cum[-1] if cum else dist_km
 
@@ -203,6 +204,7 @@ class RiderService:
             "coords": coords,
             "distance_km": dist_km,
             "duration_min": dur_min,
+            "duration_sec": duration_sec,
             "steps": steps_out,
             "cities_along": cities,
             "alt": alt,
@@ -294,7 +296,8 @@ class RiderService:
     ) -> dict[str, Any]:
         routes = await self._query_osrm([(start_lat, start_lon), (end_lat, end_lon)], alternatives=True)
         if routes:
-            parsed = self._parse_osrm_route(routes[0], alt=False, source="osrm")
+            fastest = min(routes, key=lambda r: (float(r.get("duration", 1e9)), float(r.get("distance", 1e9))))
+            parsed = self._parse_osrm_route(fastest, alt=False, source="osrm")
         else:
             parsed = self._straight_line_fallback(start_lat, start_lon, end_lat, end_lon, end_name)
 
@@ -337,6 +340,8 @@ class RiderService:
                 ex_u, ey_u = px, py
             escape_pt = to_latlon(ex_u * (hazard_radius_km * 1.45), ey_u * (hazard_radius_km * 1.45))
 
+        best_clearing_arc: list[list[float]] | None = None
+        best_clearing_km = 1e9
         best_arc: list[list[float]] | None = None
         best_margin = -1e9
 
@@ -374,11 +379,16 @@ class RiderService:
 
                 clears, margin = _clears_all_hazards(candidate_arc, all_hazards, factor=1.2)
                 if clears:
-                    return candidate_arc
-                if margin > best_margin:
+                    arc_km = _cumulative_distances(candidate_arc)[-1]
+                    if arc_km < best_clearing_km:
+                        best_clearing_km = arc_km
+                        best_clearing_arc = candidate_arc
+                elif margin > best_margin:
                     best_margin = margin
                     best_arc = candidate_arc
 
+        if best_clearing_arc is not None:
+            return best_clearing_arc
         return list(best_arc or [[round(cur_lat, 6), round(cur_lon, 6)], [round(post_lat, 6), round(post_lon, 6)]])
 
     def _ensure_route_clears_all_hazards(
@@ -528,14 +538,16 @@ class RiderService:
 
         cum = _cumulative_distances(arc_coords)
         bypass_km = round(cum[min(len(cum) - 1, 35)] if cum else max(hazard_radius_km * 2.5, 4.0), 2)
-        dist_km = round(cum[-1] * 1.08, 2) if cum else round(haversine_km(cur_lat, cur_lon, dest_lat, dest_lon) * 1.35, 2)
-        dur_min = max(3, int(round(dist_km / 36.0 * 60.0)))
+        dist_km = round(cum[-1] * 1.04, 2) if cum else round(haversine_km(cur_lat, cur_lon, dest_lat, dest_lon) * 1.35, 2)
+        duration_sec = round(dist_km / 36.0 * 3600.0, 1)
+        dur_min = max(3, int(round(duration_sec / 60.0)))
         cities = self.extract_cities_along_route(arc_coords, dist_km)
         h_label = hazard_type.replace("_", " ").title()
         return {
             "coords": arc_coords,
             "distance_km": dist_km,
             "duration_min": dur_min,
+            "duration_sec": duration_sec,
             "steps": [
                 {
                     "instruction": f"Take alternative bypass around {h_label}",
@@ -582,10 +594,11 @@ class RiderService:
         hazard_lat: float,
         hazard_lon: float,
         hazard_type: str = "road_block",
-        hazard_radius_km: float = 2.0,
+        hazard_radius_km: float = 1.2,
         dest_name: str = "Destination",
         original_tail: list[list[float]] | None = None,
         hazards: list[dict[str, Any]] | None = None,
+        attempt: int = 1,
     ) -> dict[str, Any]:
         all_hazards = list(hazards or [])
         if not all_hazards:
@@ -596,27 +609,50 @@ class RiderService:
                 "type": hazard_type,
             }]
 
+        # If rider or destination is trapped inside an active hazard zone, no safe route exists
+        start_clear, _ = _clears_all_hazards([[cur_lat, cur_lon]], all_hazards, factor=1.0)
+        dest_clear, _ = _clears_all_hazards([[dest_lat, dest_lon]], all_hazards, factor=1.0)
+        if not start_clear or not dest_clear:
+            return {
+                "ok": False,
+                "trapped": True,
+                "error": "No safe alternative route found",
+                "coords": [],
+                "distance_km": 0.0,
+                "duration_min": 0,
+                "steps": [],
+                "cities_along": [],
+                "alt": True,
+                "source": "blocked",
+                "end": {"name": dest_name, "lat": dest_lat, "lon": dest_lon},
+            }
+
         candidates: list[tuple[float, dict[str, Any]]] = []
         est_direct_km = max(10.0, haversine_km(cur_lat, cur_lon, dest_lat, dest_lon) * 1.4)
         baseline_km = est_direct_km
+        baseline_dur_sec = est_direct_km / 38.0 * 3600.0
 
         async with httpx.AsyncClient(timeout=8.0) as client:
             # 1. Probe OSRM alternatives=true directly
             direct_alts = await self._query_osrm([(cur_lat, cur_lon), (dest_lat, dest_lon)], alternatives=True, client=client)
             if direct_alts:
                 baseline_km = max(baseline_km, float(direct_alts[0].get("distance", 0.0)) / 1000.0)
-            max_allowed_km = max(baseline_km * 2.4 + 35.0, 120.0)
+                baseline_dur_sec = max(60.0, float(direct_alts[0].get("duration", baseline_dur_sec)))
+            max_allowed_km = max(baseline_km * (2.4 + 0.3 * max(0, attempt - 1)) + 35.0, 120.0)
 
             for r in direct_alts:
                 parsed = self._parse_osrm_route(r, alt=True, source="osrm_alt")
                 if parsed["distance_km"] > max_allowed_km:
                     continue
-                clears, margin = _clears_all_hazards(parsed["coords"], all_hazards, factor=1.25)
+                clears, margin = _clears_all_hazards(parsed["coords"], all_hazards, factor=1.0)
                 if clears:
                     candidates.append((margin, parsed))
 
-            # 2. If direct alternatives still enter any hazard zone, probe lateral & regional town detours
-            if not candidates:
+            # 2. Probe lateral & regional town detours unless a direct alt is already near-optimal in travel time
+            has_near_optimal_fast = any(
+                c[1].get("duration_sec", 1e9) <= baseline_dur_sec * 1.10 for c in candidates
+            )
+            if not has_near_optimal_fast:
                 ky = 111.32
                 kx = 111.32 * math.cos(math.radians(hazard_lat)) or 1e-6
                 vx = (dest_lon - cur_lon) * kx
@@ -625,38 +661,45 @@ class RiderService:
                 ux, uy = vx / norm, vy / norm
                 px, py = -uy, ux
 
+                if attempt <= 1:
+                    lat_scales = (max(3.8, hazard_radius_km * 2.5), 10.0, 24.0)
+                elif attempt == 2:
+                    lat_scales = (max(6.0, hazard_radius_km * 3.5), 18.0, 42.0)
+                else:
+                    lat_scales = (max(9.0, hazard_radius_km * 4.5), 28.0, 65.0)
+
                 probe_chains: list[list[tuple[float, float]]] = []
                 for side in (1.0, -1.0):
-                    for km in (max(6.5, hazard_radius_km * 2.8), 16.0, 32.0):
+                    for km in lat_scales:
                         wp_lat = hazard_lat + (side * py * km) / ky
                         wp_lon = hazard_lon + (side * px * km) / kx
                         probe_chains.append([(cur_lat, cur_lon), (wp_lat, wp_lon), (dest_lat, dest_lon)])
 
                     # Two-point flanking bypass around hazard
-                    flank_km = max(6.5, hazard_radius_km * 2.8)
+                    flank_mult = 2.6 if attempt <= 1 else 3.6 + 0.8 * (attempt - 2)
+                    flank_km = max(4.2, hazard_radius_km * flank_mult)
                     pre_lat = hazard_lat + (-uy * flank_km * 0.7 + side * py * flank_km) / ky
                     pre_lon = hazard_lon + (-ux * flank_km * 0.7 + side * px * flank_km) / kx
                     post_lat = hazard_lat + (uy * flank_km * 0.7 + side * py * flank_km) / ky
                     post_lon = hazard_lon + (ux * flank_km * 0.7 + side * px * flank_km) / kx
                     probe_chains.append([(cur_lat, cur_lon), (pre_lat, pre_lon), (post_lat, post_lon), (dest_lat, dest_lon)])
 
-                # Add laterally offset Nepal towns across short/medium/regional bands (6..115 km)
+                # Add laterally offset Nepal towns across short/medium/regional bands (4..115 km)
                 band_near: list[tuple[float, dict[str, Any]]] = []
                 band_mid: list[tuple[float, dict[str, Any]]] = []
                 band_far: list[tuple[float, dict[str, Any]]] = []
                 for loc in self.weather_service.locations:
                     d_haz = haversine_km(loc["lat"], loc["lon"], hazard_lat, hazard_lon)
-                    if not (max(5.5, hazard_radius_km * 2.0) <= d_haz <= 115.0):
+                    if not (max(3.5, hazard_radius_km * 1.8) <= d_haz <= 115.0):
                         continue
-                    pt_clear, _ = _clears_all_hazards([[loc["lat"], loc["lon"]]], all_hazards, factor=1.3)
+                    pt_clear, _ = _clears_all_hazards([[loc["lat"], loc["lon"]]], all_hazards, factor=1.25)
                     if not pt_clear:
                         continue
                     dx = (loc["lon"] - hazard_lon) * kx
                     dy = (loc["lat"] - hazard_lat) * ky
                     lat_offset = abs(dx * px + dy * py)
-                    if lat_offset < 3.5:
+                    if lat_offset < 2.5:
                         continue
-                    # Prefer strong lateral offset & towns roughly between cur and dest
                     score = d_haz - lat_offset * 0.6
                     if d_haz <= 30.0:
                         band_near.append((score, loc))
@@ -670,29 +713,36 @@ class RiderService:
                 for _, loc in (band_near[:2] + band_mid[:3] + band_far[:3]):
                     probe_chains.append([(cur_lat, cur_lon), (loc["lat"], loc["lon"]), (dest_lat, dest_lon)])
 
-                sem = asyncio.Semaphore(6)
+                sem = asyncio.Semaphore(8)
 
                 async def _probe(chain: list[tuple[float, float]]):
                     async with sem:
-                        return await self._query_osrm(chain, alternatives=False, client=client)
+                        return await self._query_osrm(chain, alternatives=True, client=client)
 
                 results = await asyncio.gather(*[_probe(c) for c in probe_chains[:16]], return_exceptions=True)
                 for res in results:
                     if not isinstance(res, list) or not res:
                         continue
-                    parsed = self._parse_osrm_route(res[0], alt=True, source="osrm_detour")
-                    if parsed["distance_km"] > max_allowed_km:
-                        continue
-                    clears, margin = _clears_all_hazards(parsed["coords"], all_hazards, factor=1.25)
-                    if clears:
-                        candidates.append((margin, parsed))
+                    for r_alt in res:
+                        parsed = self._parse_osrm_route(r_alt, alt=True, source="osrm_detour")
+                        if parsed["distance_km"] > max_allowed_km:
+                            continue
+                        clears, margin = _clears_all_hazards(parsed["coords"], all_hazards, factor=1.0)
+                        if clears:
+                            candidates.append((margin, parsed))
 
         if candidates:
-            # Prefer shortest route that strictly clears all hazard zones
-            candidates.sort(key=lambda item: item[1]["distance_km"])
+            # Pick the FASTEST safe route to the final destination (duration_sec, then distance_km, then margin)
+            candidates.sort(
+                key=lambda item: (
+                    float(item[1].get("duration_sec", item[1]["duration_min"] * 60.0)),
+                    float(item[1]["distance_km"]),
+                    -float(item[0]),
+                )
+            )
             chosen = candidates[0][1]
         else:
-            # 3. Local bypass arc fallback (guaranteed to clear hazard circle)
+            # 3. Local bypass arc fallback (strictly clearing all hazard zones)
             chosen = self._build_local_bypass_arc(
                 cur_lat, cur_lon, dest_lat, dest_lon,
                 hazard_lat, hazard_lon, hazard_radius_km,
@@ -700,6 +750,22 @@ class RiderService:
                 hazards=all_hazards,
             )
 
+        clears_final, _ = _clears_all_hazards(chosen["coords"], all_hazards, factor=1.0)
+        if not clears_final:
+            return {
+                "ok": False,
+                "error": "No safe alternative route found",
+                "coords": [],
+                "distance_km": 0.0,
+                "duration_min": 0,
+                "steps": [],
+                "cities_along": [],
+                "alt": True,
+                "source": "blocked",
+                "end": {"name": dest_name, "lat": dest_lat, "lon": dest_lon},
+            }
+
+        chosen["ok"] = True
         chosen["hazard"] = {
             "type": hazard_type,
             "label": hazard_type.upper().replace("_", " "),

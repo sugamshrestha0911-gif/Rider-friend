@@ -2,9 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#e83434" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <title>Sawari Surakshya • Live Weather, AQI &amp; Rider Hub</title>
-  <link rel="stylesheet" href="/static/style.css?v=4" />
+  <link rel="stylesheet" href="/static/style.css?v=5" />
 </head>
 <body>
   <header class="topbar">
@@ -24,6 +28,7 @@
         <span class="dot" id="espDot"></span>
         <span id="espStatusText">ESP32: Checking...</span>
       </div>
+      <button type="button" class="btn btn-sm" id="phoneLinkBtn" title="Open on mobile phone">&#128241; Phone Link</button>
     </div>
   </header>
 
@@ -186,6 +191,7 @@
     </section>
   </main>
 
+  <script src="/static/mobile_link.js?v=1"></script>
   <script src="/static/app.js?v=5"></script>
 </body>
 </html>

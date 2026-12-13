@@ -29,10 +29,16 @@ Or specify a COM port explicitly:
 powershell -ExecutionPolicy Bypass -File scripts\flash_esp32.ps1 -Port COM3
 ```
 
-## 2. Run the FastAPI Server
+## 2. Run the FastAPI Server (PC & Mobile Phone Access)
 
 ```powershell
-python -m uvicorn server:app --app-dir nepal_weather_app --host 127.0.0.1 --port 8000
+powershell -ExecutionPolicy Bypass -File scripts\run_server.ps1
+```
+
+Or run uvicorn directly on all network interfaces (`0.0.0.0`):
+
+```powershell
+python -m uvicorn server:app --app-dir nepal_weather_app --host 0.0.0.0 --port 8000
 ```
 
 ## 3. Demo Flow

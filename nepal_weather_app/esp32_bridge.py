@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -25,6 +27,46 @@ import speech_recognition as sr
 TARGET_VID = 0x303A
 DEFAULT_PORT = "COM3"
 BAUD_RATE = 115200
+
+
+def synthesize_alert_beep_pcm(pattern: str = "hazard", sample_rate: int = 16000) -> bytes:
+    """
+    Generate crisp 16kHz 16-bit mono PCM alert beeps for the ESP32 MAX98357A speaker.
+    """
+    if pattern == "blocked":
+        notes = [(880.0, 0.14), (0.0, 0.06), (520.0, 0.22), (0.0, 0.06), (520.0, 0.22)]
+    elif pattern == "chime":
+        notes = [(660.0, 0.10), (0.0, 0.03), (880.0, 0.14)]
+    else:
+        # Urgent triple hazard alert beep
+        notes = [
+            (988.0, 0.11),
+            (0.0, 0.05),
+            (1318.0, 0.11),
+            (0.0, 0.05),
+            (988.0, 0.13),
+            (0.0, 0.08),
+        ]
+
+    amp = 15000
+    fade_samples = max(1, int(sample_rate * 0.006))
+    chunks: list[bytes] = []
+    for freq, dur in notes:
+        total = max(1, int(sample_rate * dur))
+        if freq <= 0.0:
+            chunks.append(b"\x00\x00" * total)
+            continue
+        buf = bytearray(total * 2)
+        for i in range(total):
+            env = 1.0
+            if i < fade_samples:
+                env = i / fade_samples
+            elif i > total - fade_samples:
+                env = max(0.0, (total - i) / fade_samples)
+            val = int(amp * env * math.sin(2.0 * math.pi * freq * (i / sample_rate)))
+            struct.pack_into("<h", buf, i * 2, max(-32768, min(32767, val)))
+        chunks.append(bytes(buf))
+    return b"".join(chunks)
 
 
 def synthesize_windows_tts_pcm(text: str, sample_rate: int = 16000) -> bytes:
@@ -124,6 +166,9 @@ class ESP32Bridge:
         self._last_display_mode: str = ""
         self._session_synced: bool = False
         self._status_received: bool = False
+        self._audio_active = threading.Event()
+        self._audio_ack = threading.Event()
+        self._last_nav_alt: bool | None = None
 
         self._reader_thread: threading.Thread | None = None
 
@@ -353,7 +398,7 @@ class ESP32Bridge:
 
     def send_weather(self, payload: dict[str, Any]) -> bool:
         self.cache_weather(payload)
-        if not self.connected:
+        if not self.connected or self._audio_active.is_set():
             return False
         compact = {
             "city": self._clean_ascii(payload.get("city"), 18, "Nepal"),
@@ -370,24 +415,29 @@ class ESP32Bridge:
 
     def send_nav(self, payload: dict[str, Any]) -> bool:
         self.cache_nav(payload)
-        if not self.connected:
+        if not self.connected or self._audio_active.is_set():
             return False
         hazard = self._clean_ascii(payload.get("hazard"), 20, "")
+        dist_km = round(float(payload.get("dist_km", 0.0)), 1)
+        progress = round(float(payload.get("progress", 0.0)), 1)
+        alt = bool(payload.get("alt", False))
+        urgent = bool(hazard) or progress >= 99.9 or dist_km <= 0.05 or (self._last_nav_alt is not None and alt != self._last_nav_alt)
         now = time.monotonic()
         # Prevent flooding ESP32-S3 256-byte USB CDC RX buffer while flushOLED() runs
-        if not hazard and (now - self._last_nav_sent_ts) < 0.38:
+        if not urgent and (now - self._last_nav_sent_ts) < 0.38:
             return False
-        if hazard and (now - self._last_nav_sent_ts) < 0.16:
+        if urgent and (now - self._last_nav_sent_ts) < 0.16:
             time.sleep(0.16 - (now - self._last_nav_sent_ts))
         self._last_nav_sent_ts = time.monotonic()
+        self._last_nav_alt = alt
 
         corner_in = payload.get("corner") or {}
         compact = {
             "dest": self._clean_ascii(payload.get("dest"), 14, "Dest"),
-            "dist_km": round(float(payload.get("dist_km", 0.0)), 1),
+            "dist_km": dist_km,
             "eta_min": int(payload.get("eta_min", 0)),
-            "progress": round(float(payload.get("progress", 0.0)), 1),
-            "alt": bool(payload.get("alt", False)),
+            "progress": progress,
+            "alt": alt,
             "maneuver": self._clean_ascii(payload.get("maneuver"), 14, "straight"),
             "instruction": self._clean_ascii(payload.get("instruction"), 38, "Continue on route"),
             "hazard": hazard,
@@ -400,35 +450,62 @@ class ESP32Bridge:
         }
         return self.send_line("NAV:" + json.dumps(compact, separators=(",", ":"), ensure_ascii=True))
 
+    def _sync_latest_after_audio(self) -> None:
+        if not self.connected:
+            return
+        if self._last_display_mode == "nav" and self._last_nav_payload:
+            self.send_nav(self._last_nav_payload)
+        elif self._last_weather_payload:
+            self.send_weather(self._last_weather_payload)
+
     def send_pcm(self, pcm: bytes, label: str = "PCM") -> dict[str, Any]:
         """Stream raw 16kHz 16-bit mono PCM bytes to the ESP32 MAX98357A speaker."""
         if not pcm:
             return {"ok": False, "error": "Empty PCM audio buffer"}
 
-        with self._write_lock:
-            if not self._ser or not self._ser.is_open:
-                return {"ok": False, "error": "ESP32 not connected"}
-            try:
-                header = f"AUDIO:{len(pcm)}\n".encode("ascii")
-                self._ser.write(header)
-                # Stream in 1024-byte chunks to avoid CDC buffer overrun
-                chunk_size = 1024
-                for offset in range(0, len(pcm), chunk_size):
-                    self._ser.write(pcm[offset : offset + chunk_size])
+        self._audio_active.set()
+        self._audio_ack.clear()
+        try:
+            with self._write_lock:
+                if not self._ser or not self._ser.is_open:
+                    return {"ok": False, "error": "ESP32 not connected"}
+                try:
+                    header = f"AUDIO:{len(pcm)}\n".encode("ascii")
+                    self._ser.write(header)
                     self._ser.flush()
-                    time.sleep(0.004)
-                self._emit("log", {"dir": "tx", "text": f"AUDIO:{len(pcm)} bytes ({label})"})
-                return {"ok": True, "bytes": len(pcm)}
-            except Exception as exc:
-                self.last_error = str(exc)
-                self._handle_serial_drop()
-                return {"ok": False, "error": str(exc)}
+                    # Pace chunks near 32 KB/s (16kHz 16-bit mono) to prevent ESP32 USB CDC RX overrun
+                    chunk_size = 512
+                    for offset in range(0, len(pcm), chunk_size):
+                        if self._stop_event.is_set():
+                            break
+                        self._ser.write(pcm[offset : offset + chunk_size])
+                        self._ser.flush()
+                        time.sleep(0.013)
+                    self._emit("log", {"dir": "tx", "text": f"AUDIO:{len(pcm)} bytes ({label})"})
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    self._handle_serial_drop()
+                    return {"ok": False, "error": str(exc)}
 
-    def speak_text(self, text: str) -> dict[str, Any]:
-        pcm = synthesize_windows_tts_pcm(text, sample_rate=16000)
+            # Wait briefly for ESP32 ACK:AUDIO before resuming OLED NAV/WEATHER writes
+            self._audio_ack.wait(timeout=3.0)
+            return {"ok": True, "bytes": len(pcm)}
+        finally:
+            self._audio_active.clear()
+            self._sync_latest_after_audio()
+
+    def speak_text(self, text: str, alert_beep: str | None = None) -> dict[str, Any]:
+        beep_pcm = synthesize_alert_beep_pcm(alert_beep) if alert_beep else b""
+        tts_pcm = synthesize_windows_tts_pcm(text, sample_rate=16000) if (text or "").strip() else b""
+        pcm = beep_pcm + tts_pcm
         if not pcm:
             return {"ok": False, "error": "TTS synthesis produced empty audio"}
-        return self.send_pcm(pcm, label=text[:50])
+        label = f"{alert_beep.upper()}+TTS: {text[:40]}" if alert_beep else text[:50]
+        return self.send_pcm(pcm, label=label)
+
+    def play_alert_beep(self, pattern: str = "hazard") -> dict[str, Any]:
+        pcm = synthesize_alert_beep_pcm(pattern)
+        return self.send_pcm(pcm, label=f"BEEP:{pattern}")
 
     def _handle_serial_drop(self) -> None:
         if self._ser:
@@ -520,6 +597,9 @@ class ESP32Bridge:
                             threading.Thread(target=self._sync_cached_screen, daemon=True).start()
                     except json.JSONDecodeError:
                         pass
+
+                elif line.startswith("ACK:AUDIO") or line.startswith("ERR:AUDIO"):
+                    self._audio_ack.set()
 
                 elif line.startswith("READY:"):
                     self._session_synced = False

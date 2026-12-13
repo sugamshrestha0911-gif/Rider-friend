@@ -225,6 +225,10 @@ bool flushOLED() {
   // Page Addressing Mode (0x20, 0x02) works cleanly on SSD1306 and is safe on SH1106
   oledWriteCmd(0x20);
   oledWriteCmd(0x02);
+  oledWriteCmd(SSD1306_CHARGEPUMP);
+  oledWriteCmd(0x14);
+  oledWriteCmd(SSD1306_SETCONTRAST);
+  oledWriteCmd(0xCF);
   oledWriteCmd(SSD1306_DISPLAYALLON_RESUME);
   oledWriteCmd(SSD1306_NORMALDISPLAY);
   oledWriteCmd(SSD1306_DISPLAYON);
@@ -557,20 +561,37 @@ void renderHazardOverlay() {
   display.fillRect(0, 0, 128, 14, SSD1306_WHITE);
   display.setTextSize(1);
   display.setTextColor(SSD1306_BLACK);
-  display.setCursor(16, 3);
-  display.print("! HAZARD ALERT !");
 
-  display.setTextColor(SSD1306_WHITE);
   String h = lastNav.hazard;
   h.toUpperCase();
-  int hx = max(0, (128 - (int)h.length() * 6) / 2);
+
+  String banner = "! HAZARD ALERT !";
+  String sub = "Taking Alt Route!";
+  String mid = h;
+  if (h == "NO SAFE ROUTE") {
+    banner = "! ROUTE BLOCKED !";
+    mid = "NO SAFE ROUTE";
+    sub = "Simulation Stopped";
+  } else if (h == "ARRIVED") {
+    banner = "! TRIP COMPLETE !";
+    mid = lastNav.dest;
+    sub = "Reached Safely!";
+  }
+
+  int bx = max(0, (128 - (int)banner.length() * 6) / 2);
+  display.setCursor(bx, 3);
+  display.print(banner);
+
+  display.setTextColor(SSD1306_WHITE);
+  int hx = max(0, (128 - (int)mid.length() * 6) / 2);
   display.setCursor(hx, 22);
-  display.print(truncateStr(h, 21));
+  display.print(truncateStr(mid, 21));
 
   display.fillRoundRect(6, 38, 116, 20, 3, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK);
-  display.setCursor(13, 44);
-  display.print("Taking Alt Route!");
+  int sx = max(8, (128 - (int)sub.length() * 6) / 2);
+  display.setCursor(sx, 44);
+  display.print(sub);
   display.setTextColor(SSD1306_WHITE);
   flushOLED();
 }
@@ -936,6 +957,8 @@ void handleNavCmd(const String &jsonStr) {
     hazardOverlayActive = true;
     hazardOverlayUntil = millis() + 2000;
     renderHazardOverlay();
+  } else if (hazardOverlayActive && millis() < hazardOverlayUntil) {
+    // Keep active 2s hazard banner visible while updated nav state is cached
   } else {
     hazardOverlayActive = false;
     setLedIdle();

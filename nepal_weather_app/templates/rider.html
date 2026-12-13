@@ -2,10 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#e83434" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <title>Sawari Surakshya • Rider Dispatch &amp; Hazard Rerouting</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4" />
+  <link rel="stylesheet" href="/static/style.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -29,6 +33,8 @@
         <input type="checkbox" id="realGpsToggle" style="accent-color:#e83434;" />
         Follow Real GPS
       </label>
+      <button type="button" class="btn btn-sm btn-primary" id="topbarChatBtn" title="Ask Route & Hazard Assistant">&#129302; Chat Bot</button>
+      <button type="button" class="btn btn-sm" id="phoneLinkBtn" title="Open on mobile phone">&#128241; Phone Link</button>
       <a href="https://www.google.com/maps" target="_blank" rel="noopener" class="btn btn-primary btn-sm" id="googleMapsLink">
         &#128506; Google Maps
       </a>
@@ -84,7 +90,7 @@
         </div>
         <div style="display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; color:var(--muted); font-weight:600;">
           <span>Sim Speed: <strong id="speedLabel" style="color:var(--text);">6x</strong></span>
-          <input type="range" id="speedSlider" min="1" max="25" value="6" style="width:185px; accent-color:#e83434;" />
+          <input type="range" id="speedSlider" min="1" max="25" value="6" style="flex:1; max-width:185px; min-width:110px; accent-color:#e83434;" />
         </div>
         <div class="progress-track">
           <div class="progress-fill" id="rideProgressBar"></div>
@@ -180,10 +186,56 @@
           </div>
         </div>
       </div>
+
+      <!-- Floating Chat Bot Trigger (desktop bottom-right) -->
+      <button type="button" class="chat-fab" id="chatToggleBtn" title="Open Route & Hazard Chat Bot">
+        &#129302; Chat Bot
+        <span class="chat-unread-badge" id="chatUnreadBadge" style="display:none;">0</span>
+      </button>
     </main>
   </div>
 
+  <!-- Route & Hazard Sound Alert Chat Bot Drawer -->
+  <section class="rider-chat-drawer" id="riderChatDrawer" aria-label="Route & Hazard Chat Bot">
+    <div class="chat-header">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span style="font-size:1.15rem;">&#129302;</span>
+        <div>
+          <div style="font-weight:800; font-size:0.9rem;">Sawari Route &amp; Hazard Bot</div>
+          <div style="font-size:0.7rem; color:#cbd5e1;">Browser + ESP32 Speaker Alerts Armed</div>
+        </div>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button type="button" class="btn btn-sm" id="chatTestSoundBtn" style="padding:4px 8px; font-size:0.72rem;" title="Test browser & device speaker beep">&#128266; Test Beep</button>
+        <button type="button" class="warn-close" id="chatCloseBtn" style="color:#fff;" aria-label="Close">&times;</button>
+      </div>
+    </div>
+
+    <div class="chat-messages" id="chatMessages">
+      <div class="chat-msg bot">
+        <div class="chat-msg-text">Namaste! Ask me your route (e.g. <strong>"from Kathmandu to Pokhara"</strong> or <strong>"Muglin to Chitwan"</strong>). If a hazard appears within 2 km, I will alert you with a beep and voice on both your browser and ESP32 device speaker!</div>
+        <div class="chat-msg-time">Ready</div>
+      </div>
+    </div>
+
+    <div class="chat-quick-row">
+      <button type="button" class="chip chat-quick-chip" data-prompt="From Kathmandu to Pokhara">KTM &rarr; Pokhara</button>
+      <button type="button" class="chip chat-quick-chip" data-prompt="From Kathmandu to Hetauda and start">KTM &rarr; Hetauda &amp; Go</button>
+      <button type="button" class="chip chat-quick-chip" data-prompt="Road blockage">Road Block</button>
+      <button type="button" class="chip chat-quick-chip" data-prompt="Start ride">Start Ride</button>
+    </div>
+
+    <div class="chat-input-row">
+      <button type="button" class="btn btn-sm" id="chatVoiceBtn" title="Speak route">&#127908;</button>
+      <input type="text" id="chatInput" class="input" placeholder="e.g. From Kathmandu to Pokhara..." autocomplete="off" />
+      <button type="button" class="btn btn-primary btn-sm" id="chatSendBtn">Send</button>
+    </div>
+  </section>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="/static/rider.js?v=6"></script>
+  <script src="/static/mobile_link.js?v=1"></script>
+  <script src="/static/sound_alerts.js?v=1"></script>
+  <script src="/static/rider.js?v=9"></script>
+  <script src="/static/rider_chat.js?v=1"></script>
 </body>
 </html>
