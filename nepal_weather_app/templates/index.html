@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nepal Live Weather & AQI Hub</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">NP</div>
+      <div>
+        <h1>Nepal Live Weather &amp; AQI Hub</h1>
+        <span>{{ location_count }} Municipalities &amp; Rural Municipalities • ESP32-S3 Sync</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="esp-pill" id="espStatusPill">
+        <span class="dot" id="espDot"></span>
+        <span id="espStatusText">ESP32: Checking...</span>
+      </div>
+      <a href="/rider" class="btn btn-primary" id="riderDirectionBtn">
+        <span>&#127949;</span> Rider Direction &rarr;
+      </a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Search & Voice Controls -->
+    <section class="card">
+      <div class="search-bar-wrap">
+        <div class="autocomplete-wrap">
+          <input
+            type="text"
+            id="citySearchInput"
+            class="input"
+            placeholder="Search any of 753 Nepal cities, municipalities, or districts (e.g. Kathmandu, Pokhara, Muglin)..."
+            autocomplete="off"
+          />
+          <div class="autocomplete-list" id="cityAutocomplete"></div>
+        </div>
+        <button class="btn btn-primary" id="searchBtn">Search &amp; Sync OLED</button>
+        <button class="btn" id="browserVoiceBtn" title="Speak city using PC/Browser microphone">&#127908; Browser Voice</button>
+        <button class="btn btn-amber" id="espVoiceBtn" title="Record 3s using ESP32 INMP441 microphone">&#128266; ESP32 Mic (3s)</button>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div class="chip-row" id="quickCities">
+          <button class="chip" data-city="Kathmandu">Kathmandu</button>
+          <button class="chip" data-city="Pokhara">Pokhara</button>
+          <button class="chip" data-city="Lalitpur">Lalitpur</button>
+          <button class="chip" data-city="Bharatpur">Bharatpur</button>
+          <button class="chip" data-city="Biratnagar">Biratnagar</button>
+          <button class="chip" data-city="Butwal">Butwal</button>
+          <button class="chip" data-city="Hetauda">Hetauda</button>
+          <button class="chip" data-city="Janakpurdham">Janakpur</button>
+        </div>
+        <span id="voiceStatusLabel" style="font-size:0.82rem; color:var(--muted);">Voice ready</span>
+      </div>
+    </section>
+
+    <!-- Current Weather & AQI -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-title">
+          <span>Live Weather</span>
+          <button class="btn btn-sm btn-green" id="speakWeatherBtn">&#128264; Play TTS on ESP32 Speaker</button>
+        </div>
+        <div class="weather-hero">
+          <div>
+            <div class="city-heading" id="wCity">Kathmandu</div>
+            <div class="sub-meta" id="wMeta">Loading Nepal weather...</div>
+            <div style="margin-top: 12px; display:flex; align-items:center; gap:16px;">
+              <span id="wIcon" style="font-size:3rem;">&#9728;&#65039;</span>
+              <div>
+                <div class="temp-big" id="wTemp">--&deg;C</div>
+                <div id="wCondition" style="font-weight:600; color:var(--accent); margin-top:4px;">--</div>
+              </div>
+            </div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-size:0.85rem; color:var(--muted);">Today High / Low</div>
+            <div style="font-size:1.35rem; font-weight:800;" id="wHighLow">-- / --</div>
+            <div style="font-size:0.8rem; color:var(--muted); margin-top:6px;" id="wCoords">--</div>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <div class="m-label">Feels Like</div>
+            <div class="m-val" id="mFeels">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">Humidity</div>
+            <div class="m-val" id="mHumidity">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">Wind Speed</div>
+            <div class="m-val" id="mWind">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">Pressure</div>
+            <div class="m-val" id="mPressure">--</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>US Air Quality Index (AQI)</span>
+          <span id="aqiCategoryLabel" style="color:var(--green);">--</span>
+        </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+          <div class="aqi-badge" id="aqiBadge" style="background:#22c55e; color:#04130a;">
+            <span id="aqiValue">--</span>
+            <span style="font-size:0.82rem; font-weight:700;">US AQI</span>
+          </div>
+          <div style="font-size:0.84rem; color:var(--muted);" id="aqiAdvice">Fetching live air quality...</div>
+        </div>
+        <div class="aqi-bar">
+          <div class="aqi-pointer" id="aqiPointer" style="left:15%;"></div>
+        </div>
+        <div class="metrics-grid" style="grid-template-columns: repeat(2, 1fr);">
+          <div class="metric-box">
+            <div class="m-label">PM2.5</div>
+            <div class="m-val" id="mPm25">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">PM10</div>
+            <div class="m-val" id="mPm10">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">Ozone (O3)</div>
+            <div class="m-val" id="mO3">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">NO2</div>
+            <div class="m-val" id="mNo2">--</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 12-Hour & 5-Day Forecasts -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>12-Hour Forecast</span></div>
+        <div class="hourly-strip" id="hourlyStrip"></div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>5-Day Forecast</span></div>
+        <div class="daily-list" id="dailyList"></div>
+      </div>
+    </section>
+
+    <!-- Hardware & ESP32 Diagnostics -->
+    <section class="card" style="margin-top:18px;">
+      <div class="card-title">
+        <span>ESP32-S3 SuperMini Hardware Bridge (OLED + Speaker + Mic)</span>
+        <span id="hwFlags" style="font-size:0.78rem; color:var(--muted);">OLED: -- | Speaker: -- | Mic: --</span>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px; align-items:center;">
+        <select id="portSelect" class="input" style="width:auto; min-width:210px; padding:8px 12px;"></select>
+        <button class="btn btn-sm btn-primary" id="connectBtn">Connect ESP32</button>
+        <button class="btn btn-sm" id="disconnectBtn">Disconnect</button>
+        <button class="btn btn-sm" id="pingBtn">PING</button>
+        <button class="btn btn-sm" id="oledScanBtn">OLED_SCAN</button>
+        <input type="text" id="customSpeakInput" class="input" style="flex:1; min-width:200px; padding:8px 12px;" placeholder="Custom TTS text for ESP32 speaker..." />
+        <button class="btn btn-sm btn-green" id="customSpeakBtn">Speak Text</button>
+      </div>
+      <div class="serial-console" id="serialConsole"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

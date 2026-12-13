@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rider Direction &amp; Hazard Rerouting — Nepal</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" class="btn btn-sm">&larr; Weather Hub</a>
+      <div>
+        <h1>Rider Direction &amp; Live Hazard Rerouting</h1>
+        <span>{{ location_count }} Nepal Local Levels • OSRM + Google Maps + ESP32 OLED Corner</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="esp-pill">
+        <span class="dot" id="espDot"></span>
+        <span id="espStatusText">ESP32: Checking...</span>
+      </div>
+      <label class="btn btn-sm" style="cursor:pointer;">
+        <input type="checkbox" id="realGpsToggle" style="accent-color:#38bdf8;" />
+        Follow Real Browser GPS
+      </label>
+      <a href="https://www.google.com/maps" target="_blank" rel="noopener" class="btn btn-primary btn-sm" id="googleMapsLink">
+        &#128506; Open in Google Maps
+      </a>
+    </div>
+  </header>
+
+  <div class="rider-shell">
+    <!-- Left Sidebar -->
+    <aside class="rider-sidebar">
+      <!-- Route Planner -->
+      <section class="rider-section">
+        <h3>
+          <span>Route Planner</span>
+          <button class="btn btn-sm" id="useLiveGpsBtn" style="padding:4px 8px; font-size:0.74rem;">&#128205; Use Live GPS</button>
+        </h3>
+        <div style="display:flex; flex-direction:column; gap:9px;">
+          <div class="autocomplete-wrap">
+            <input type="text" id="startInput" class="input" placeholder="Starting Point (e.g. Kathmandu)" value="Kathmandu" autocomplete="off" />
+            <div class="autocomplete-list" id="startAutocomplete"></div>
+          </div>
+          <div class="autocomplete-wrap">
+            <input type="text" id="endInput" class="input" placeholder="Ending Point (e.g. Pokhara)" value="Pokhara" autocomplete="off" />
+            <div class="autocomplete-list" id="endAutocomplete"></div>
+          </div>
+          <button class="btn btn-primary" id="computeRouteBtn" style="justify-content:center;">&#128739; Compute Driving Route</button>
+        </div>
+        <div class="chip-row" style="margin-top:10px;" id="presetRoutes">
+          <button class="chip" data-start="Kathmandu" data-end="Pokhara">KTM &rarr; Pokhara</button>
+          <button class="chip" data-start="Kathmandu" data-end="Bharatpur">KTM &rarr; Chitwan</button>
+          <button class="chip" data-start="Pokhara" data-end="Lumbini Sanskritik">Pokhara &rarr; Lumbini</button>
+          <button class="chip" data-start="Kathmandu" data-end="Hetauda">KTM &rarr; Hetauda</button>
+        </div>
+      </section>
+
+      <!-- Live Ride Simulation -->
+      <section class="rider-section">
+        <h3>
+          <span>Live Ride Simulation</span>
+          <span id="routeSummaryText" style="color:var(--accent); font-size:0.78rem;">-- km • -- min</span>
+        </h3>
+        <div style="display:flex; gap:8px; margin-bottom:10px;">
+          <button class="btn btn-green" id="startRideBtn" style="flex:1; justify-content:center;">&#9654; Start Ride</button>
+          <button class="btn" id="resetRideBtn">&#8634; Reset</button>
+        </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; color:var(--muted);">
+          <span>Sim Speed: <strong id="speedLabel" style="color:var(--text);">6x</strong></span>
+          <input type="range" id="speedSlider" min="1" max="25" value="6" style="width:180px; accent-color:#38bdf8;" />
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="rideProgressBar"></div>
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:0.76rem; color:var(--muted); margin-top:5px;">
+          <span id="rideProgressPct">0% completed</span>
+          <span id="rideRemainingText">-- km left</span>
+        </div>
+      </section>
+
+      <!-- Hazard Simulation Controls -->
+      <section class="rider-section">
+        <h3>
+          <span>Hazard Simulation</span>
+          <label style="font-size:0.72rem; text-transform:none; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
+            <input type="checkbox" id="speakHazardToggle" checked style="accent-color:#22c55e;" />
+            Speak Alert
+          </label>
+        </h3>
+        <div class="hazard-banner" id="hazardAlertBanner" style="margin-bottom:9px;"></div>
+        <div class="hazard-grid">
+          <button class="btn btn-red btn-sm" id="btnRandomHazard">&#9889; Random Hazard Ahead</button>
+          <button class="btn btn-amber btn-sm" data-hazard="earthquake">&#127755; Earthquake</button>
+          <button class="btn btn-amber btn-sm" data-hazard="road_block">&#128679; Road Blockage</button>
+          <button class="btn btn-amber btn-sm" data-hazard="flooding">&#127754; Flooding</button>
+          <button class="btn btn-sm" id="btnClickMapHazard">&#128204; Click Map to Block</button>
+          <button class="btn btn-sm" id="btnClearHazards">&#10006; Clear Hazards</button>
+        </div>
+      </section>
+
+      <!-- Cities Passed Log -->
+      <section class="rider-section" style="flex:1;">
+        <h3>
+          <span>Cities Passed (OLED Corner Sync)</span>
+          <span id="citiesPassedCount" style="color:var(--accent);">0</span>
+        </h3>
+        <div class="cities-passed-list" id="citiesPassedList">
+          <div style="font-size:0.8rem; color:var(--muted);">Start Ride to stream live city weather &amp; AQI to the map corner and ESP32 OLED.</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Map Area -->
+    <main class="map-wrap">
+      <div id="riderMap"></div>
+
+      <!-- Corner Weather Overlay (mirrors ESP32 OLED top-right box) -->
+      <div class="corner-weather-overlay" id="cornerWeatherOverlay">
+        <div style="font-size:0.7rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted);">
+          Passing City • OLED Corner
+        </div>
+        <div class="cw-city" id="cwCity">Kathmandu</div>
+        <div class="cw-main">
+          <div style="display:flex; align-items:center; gap:7px;">
+            <span id="cwIcon" style="font-size:1.5rem;">&#9728;&#65039;</span>
+            <span class="cw-temp" id="cwTemp">--&deg;C</span>
+          </div>
+          <span class="cw-aqi" id="cwAqi" style="background:#22c55e;">AQI --</span>
+        </div>
+        <div style="font-size:0.76rem; color:var(--muted); margin-top:4px;" id="cwCondition">Waiting for route...</div>
+      </div>
+
+      <!-- Bottom-Left Turn-by-Turn HUD -->
+      <div class="nav-hud-overlay">
+        <div class="nav-hud-arrow" id="hudArrow">&#8593;</div>
+        <div style="flex:1; min-width:0;">
+          <div style="font-size:0.78rem; color:var(--muted); display:flex; align-items:center;">
+            <span class="alt-badge" id="hudAltBadge" style="display:none;">ALT</span>
+            <span id="hudDestEta">&gt; Pokhara • -- km • -- min</span>
+          </div>
+          <div style="font-weight:700; font-size:0.96rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" id="hudInstruction">
+            Compute route and click Start Ride
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/static/rider.js"></script>
+</body>
+</html>
