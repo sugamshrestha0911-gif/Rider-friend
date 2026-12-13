@@ -36,7 +36,7 @@ async def lifespan(_app: FastAPI):
     esp32_bridge.stop()
 
 
-app = FastAPI(title="Nepal Live Weather, AQI & Rider Navigation", lifespan=lifespan)
+app = FastAPI(title="Sawari Surakshya • Live Weather, AQI & Rider Navigation", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
@@ -151,7 +151,7 @@ async def api_weather(
         data["location"] = loc_info
 
     oled_sent = False
-    if sync_esp32 and esp32_bridge.connected:
+    if sync_esp32:
         oled_sent = esp32_bridge.send_weather(data["oled_payload"])
     data["oled_sent"] = oled_sent
     return data
@@ -309,7 +309,7 @@ async def api_rider_route(req: RiderRouteReq):
     w = await weather_service.get_weather(s_lat, s_lon, city_name=start_city)
     route["current_weather"] = w
 
-    if esp32_bridge.connected and route["steps"]:
+    if route["steps"]:
         first_step = route["steps"][0]
         nav_payload = {
             "dest": e_name or "Destination",
@@ -354,26 +354,25 @@ async def api_rider_reroute(req: RiderRerouteReq):
     alt_route["current_weather"] = w
 
     h_label = req.hazard_type.upper().replace("_", " ")
+    first_step = alt_route["steps"][0] if alt_route["steps"] else {"maneuver": "reroute", "instruction": "Taking Alt Route"}
+    nav_payload = {
+        "dest": req.dest_name,
+        "dist_km": alt_route["distance_km"],
+        "eta_min": alt_route["duration_min"],
+        "progress": round(req.progress, 1),
+        "alt": True,
+        "maneuver": "reroute",
+        "instruction": first_step["instruction"],
+        "hazard": h_label,
+        "corner": {
+            "city": w["city"],
+            "temp": w["current"]["temp"],
+            "aqi": w["aqi"]["us_aqi"],
+            "icon": w["current"]["icon"],
+        },
+    }
+    esp32_bridge.send_nav(nav_payload)
     if esp32_bridge.connected:
-        first_step = alt_route["steps"][0] if alt_route["steps"] else {"maneuver": "reroute", "instruction": "Taking Alt Route"}
-        nav_payload = {
-            "dest": req.dest_name,
-            "dist_km": alt_route["distance_km"],
-            "eta_min": alt_route["duration_min"],
-            "progress": round(req.progress, 1),
-            "alt": True,
-            "maneuver": "reroute",
-            "instruction": first_step["instruction"],
-            "hazard": h_label,
-            "corner": {
-                "city": w["city"],
-                "temp": w["current"]["temp"],
-                "aqi": w["aqi"]["us_aqi"],
-                "icon": w["current"]["icon"],
-            },
-        }
-        esp32_bridge.send_nav(nav_payload)
-
         if req.speak_alert:
             speech = (
                 f"Warning! {h_label} detected ahead near {cur_city}. "
@@ -410,9 +409,7 @@ async def api_rider_sync(req: RiderSyncReq):
         },
     }
 
-    oled_sent = False
-    if esp32_bridge.connected:
-        oled_sent = esp32_bridge.send_nav(nav_payload)
+    oled_sent = esp32_bridge.send_nav(nav_payload)
 
     return {
         "ok": True,

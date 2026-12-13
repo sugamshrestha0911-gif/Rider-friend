@@ -21,7 +21,7 @@
   };
 
   const HAZARD_RADIUS_KM = 2.2;
-  const APPROACH_TRIGGER_KM = 5.2; // Trigger diversion well BEFORE the 2.2 km blockage circle
+  const APPROACH_TRIGGER_KM = 6.0; // Trigger diversion well BEFORE the 2.2 km blockage circle
   const TICK_MS = 140;
 
   const $ = (id) => document.getElementById(id);
@@ -93,6 +93,7 @@
   let simTimer = null;
   let simDistKm = 0; // Exact distance along current routeCoords
   let simIndex = 0;
+  let rerouteInFlightCount = 0;
   let isHoldingForReroute = false;
   let currentPos = [startLoc.lat, startLoc.lon];
   let lastSyncedCity = "";
@@ -181,7 +182,7 @@
     for (let i = fromIdx; i < coords.length - 1; i++) {
       const d = pointToSegmentKm(hLat, hLon, coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
       if (d < minSegDist) minSegDist = d;
-      if (firstHitIdx === -1 && d <= radiusKm + 0.5) {
+      if (firstHitIdx === -1 && d <= radiusKm + 1.5) {
         firstHitIdx = i;
       }
     }
@@ -349,10 +350,11 @@
 
   async function syncRiderToBackend(lat, lon, distKmDone, totalKm, step, cityName, hazardLabel = "", force = false) {
     const now = Date.now();
-    const cityChanged = cityName && cityName !== lastSyncedCity;
+    const cityChanged = Boolean(cityName && cityName !== lastSyncedCity);
     if (!force && !cityChanged && !hazardLabel && now - lastSyncTime < 2200) return;
 
     lastSyncTime = now;
+    if (cityChanged) lastSyncedCity = cityName;
     const remKm = Math.max(0, totalKm - distKmDone);
     const ratio = totalKm > 0 ? remKm / totalKm : 0;
     const etaMin = remKm <= 0.1 ? 0 : Math.max(1, Math.round((activeRoute?.duration_min || 60) * ratio));
@@ -382,7 +384,7 @@
       if (data.weather) {
         updateCornerWeather(data.weather);
         if (cityChanged || !passedCities.length) {
-          lastSyncedCity = data.weather.city;
+          lastSyncedCity = cityName || data.weather.city;
           if (!passedCities.some((p) => p.name === data.weather.city)) {
             passedCities.push({
               name: data.weather.city,
@@ -503,6 +505,7 @@
         weight: 6,
         opacity: 0.95,
       }).addTo(map);
+      if (blockedLine) blockedLine.bringToFront();
     }
 
     cityMarkersLayer.clearLayers();
@@ -537,6 +540,7 @@
   // ---------------- Route Computation & Rerouting ----------------
   async function computeRoute() {
     pauseRide();
+    rerouteInFlightCount = 0;
     isHoldingForReroute = false;
     const gen = ++routeGeneration;
     clearHazardLayers();
@@ -634,11 +638,16 @@
     simIndex = 0;
     hazard.state = "bypassed";
 
-    // Mark any other monitoring hazards that the new alt route already avoids as bypassed
+    // Re-evaluate every active hazard against the new route so ALL cleared zones stay avoided
+    const altCum = computeCumDist(altData.coords);
     activeHazards.forEach((h) => {
-      if (h.state === "monitoring") {
-        const chk = analyzeHazardOnRoute(altData.coords, computeCumDist(altData.coords), 0, h.lat, h.lon, h.radiusKm);
-        if (!chk.affectsRoute) h.state = "bypassed";
+      if (routeClearsHazard(altData.coords, h, 1.02)) {
+        h.state = "bypassed";
+      } else {
+        const chk = analyzeHazardOnRoute(altData.coords, altCum, 0, h.lat, h.lon, h.radiusKm);
+        h.state = "monitoring";
+        h.diversionIdx = chk.diversionIdx;
+        h.precomputedAlt = null;
       }
     });
 
@@ -654,30 +663,21 @@
     updateHudAtDistance(0, true, hazard.label);
   }
 
-  async function precomputeAlternativeForHazard(hazard, gen) {
-    if (hazard.isPrecomputing || hazard.state !== "monitoring") return;
-    hazard.isPrecomputing = true;
-    const divIdx = Math.max(simIndex, Math.min(routeCoords.length - 2, hazard.diversionIdx));
-    const divPt = routeCoords[divIdx];
-    const tail = routeCoords.slice(divIdx);
-
-    try {
-      const altData = await fetchRerouteForHazard(hazard, divPt[0], divPt[1], tail, false);
-      if (gen !== routeGeneration || !altData || hazard.state !== "monitoring") return;
-      hazard.precomputedAlt = altData;
-
-      // Show subtle dashed green standby preview so user sees upcoming alternative direction before reaching blockage
-      if (altPreviewLine) map.removeLayer(altPreviewLine);
-      altPreviewLine = L.polyline(altData.coords, {
-        color: "#16a34a",
-        weight: 4,
-        opacity: 0.6,
-        dashArray: "6, 8",
-      }).addTo(map);
-    } catch (_) {
-    } finally {
-      hazard.isPrecomputing = false;
+  function routeClearsHazard(coords, hazard, minFactor = 1.1) {
+    if (!coords || coords.length < 2) return false;
+    for (let i = 0; i < coords.length - 1; i++) {
+      const d = pointToSegmentKm(
+        hazard.lat, hazard.lon,
+        coords[i][0], coords[i][1],
+        coords[i + 1][0], coords[i + 1][1]
+      );
+      if (d < hazard.radiusKm * minFactor) return false;
     }
+    return true;
+  }
+
+  function routeClearsAllHazards(coords, minFactor = 1.05) {
+    return activeHazards.every((h) => routeClearsHazard(coords, h, minFactor));
   }
 
   async function activateDiversionNow(hazard, holdPos) {
@@ -686,12 +686,14 @@
     const pos = holdPos || currentPos;
     const tail = routeCoords.slice(simIndex);
 
-    // If precomputed alternative starts close to our current diversion point, switch instantaneously!
+    // If precomputed alternative starts close to our current position AND strictly clears ALL hazards, switch instantaneously!
     if (hazard.precomputedAlt && hazard.precomputedAlt.coords?.length) {
       const altStart = hazard.precomputedAlt.coords[0];
-      if (haversineKm(pos[0], pos[1], altStart[0], altStart[1]) <= 1.2) {
+      if (
+        haversineKm(pos[0], pos[1], altStart[0], altStart[1]) <= 1.2 &&
+        routeClearsAllHazards(hazard.precomputedAlt.coords, 1.05)
+      ) {
         applyAltRoute(hazard.precomputedAlt, hazard, pos, tail);
-        // If user enabled Speak Alert, trigger backend alert without interrupting movement
         if ($("speakHazardToggle")?.checked) {
           syncRiderToBackend(pos[0], pos[1], 0, totalRouteKm, findStepAtDistance(0), findCityAtProgress(pos[0], pos[1]), hazard.label, true);
         }
@@ -699,14 +701,15 @@
       }
     }
 
-    // Otherwise hold rider safely BEFORE the blockage while computing alternative route
+    // Hold rider safely BEFORE the blockage while computing alternative route
     hazard.state = "rerouting";
+    rerouteInFlightCount++;
     isHoldingForReroute = true;
 
     showScreenWarning(
       "red",
-      `⚠️ ${hazard.label} Ahead! Stopping Before Blockage`,
-      `Calculating safe alternative direction around ${hazard.label.toLowerCase()}...`,
+      `⚠️ ${hazard.label} Ahead! Redirecting Route`,
+      `Calculating safe alternative route around ${hazard.label.toLowerCase()}...`,
       "WARNING"
     );
 
@@ -731,21 +734,39 @@
         Boolean($("speakHazardToggle")?.checked)
       );
       if (gen !== routeGeneration) return;
-      if (altData) {
+      if (altData && altData.coords?.length) {
         applyAltRoute(altData, hazard, pos, tail);
       } else {
         hazard.state = "monitoring";
+        pauseRide();
+        showScreenWarning(
+          "red",
+          `⛔ Stopped Before ${hazard.label}`,
+          "Could not fetch alternative route right now. Ride paused safely before blockage.",
+          "STOPPED"
+        );
+      }
+    } catch (_) {
+      if (gen === routeGeneration) {
+        hazard.state = "monitoring";
+        pauseRide();
+        showScreenWarning(
+          "red",
+          `⛔ Stopped Before ${hazard.label}`,
+          "Reroute request failed. Ride paused safely before blockage.",
+          "STOPPED"
+        );
       }
     } finally {
       if (gen === routeGeneration) {
-        isHoldingForReroute = false;
+        rerouteInFlightCount = Math.max(0, rerouteInFlightCount - 1);
+        isHoldingForReroute = rerouteInFlightCount > 0;
       }
     }
   }
 
   async function placeHazardAt(hazardType, hLat, hLon) {
     if (!routeCoords.length) return;
-    const gen = routeGeneration;
     const label = hazardType.toUpperCase().replace(/_/g, " ");
 
     const circle = L.circle([hLat, hLon], {
@@ -805,30 +826,20 @@
       true
     );
 
-    // If rider is ALREADY close to the blockage (within APPROACH_TRIGGER_KM) or diversion point is right here:
-    if (directDistKm <= APPROACH_TRIGGER_KM + 0.4 || analysis.diversionIdx <= simIndex + 2) {
-      await activateDiversionNow(hazard, currentPos);
-    } else {
-      // Blockage is further ahead: notify rider now & pre-compute standby alt route, then auto-divert when getting close!
-      showScreenWarning(
-        "amber",
-        `⚠️ ${label} Reported ${directDistKm.toFixed(1)} km Ahead`,
-        `Warning sent to screen. Alternative direction will activate automatically as you get close (~${APPROACH_TRIGGER_KM.toFixed(0)} km before blockage).`,
-        "AHEAD"
-      );
-      precomputeAlternativeForHazard(hazard, gen);
-    }
+    // Redirect immediately as soon as we know there is a hazard ahead on the route (or nearby)
+    await activateDiversionNow(hazard, currentPos);
   }
 
   function triggerHazardAhead(hazardType) {
     if (!routeCoords.length) return;
-    // Place hazard strictly ahead of rider (~12-16 km ahead if available, or ~35% of remaining route, min 6.5 km if possible)
-    const remainingKm = Math.max(0, (cumDistances[cumDistances.length - 1] || 0) - simDistKm);
+    const maxKm = cumDistances[cumDistances.length - 1] || 0;
+    const remainingKm = Math.max(0, maxKm - simDistKm);
+    if (remainingKm < 0.4) return;
     let targetOffsetKm = Math.min(18, Math.max(6.5, remainingKm * 0.32));
     if (remainingKm < 8) {
-      targetOffsetKm = Math.max(1.5, remainingKm * 0.55);
+      targetOffsetKm = Math.max(0.6, remainingKm * 0.5);
     }
-    const targetKm = Math.min((cumDistances[cumDistances.length - 1] || 0) - 0.5, simDistKm + targetOffsetKm);
+    const targetKm = Math.min(maxKm - 0.2, simDistKm + targetOffsetKm);
     const { pos } = interpolateAtDist(routeCoords, cumDistances, targetKm);
     placeHazardAt(hazardType, pos[0], pos[1]);
   }
@@ -864,18 +875,25 @@
       const maxKm = cumDistances[cumDistances.length - 1] || 0;
       let nextDistKm = Math.min(maxKm, simDistKm + stepKm);
 
-      // PROXIMITY GUARD: Check BEFORE advancing so rider NEVER crosses into a blockage
+      // PROXIMITY GUARD: Check BEFORE advancing so rider NEVER crosses into any un-bypassed hazard
       const { pos: nextPos, index: nextIdx } = interpolateAtDist(routeCoords, cumDistances, nextDistKm);
       for (const h of activeHazards) {
-        if (h.state !== "monitoring") continue;
+        if (h.state === "bypassed" || h.state === "rerouting") continue;
 
         const dCur = haversineKm(currentPos[0], currentPos[1], h.lat, h.lon);
         const dNext = haversineKm(nextPos[0], nextPos[1], h.lat, h.lon);
-        const divKm = cumDistances[h.diversionIdx] ?? maxKm;
+        const segDist = pointToSegmentKm(h.lat, h.lon, currentPos[0], currentPos[1], nextPos[0], nextPos[1]);
+        const isOnRoute = h.state === "monitoring";
+        const divKm = isOnRoute ? (cumDistances[h.diversionIdx] ?? maxKm) : maxKm;
 
-        if (dCur <= APPROACH_TRIGGER_KM || dNext <= APPROACH_TRIGGER_KM || nextIdx >= h.diversionIdx || nextDistKm >= divKm) {
-          // Clamp right at the safe diversion point BEFORE the blockage
-          const safeKm = Math.max(simDistKm, Math.min(divKm, nextDistKm));
+        if (
+          dCur <= APPROACH_TRIGGER_KM ||
+          dNext <= APPROACH_TRIGGER_KM ||
+          segDist <= APPROACH_TRIGGER_KM ||
+          (isOnRoute && (nextIdx >= h.diversionIdx || nextDistKm >= divKm))
+        ) {
+          // Stay strictly outside APPROACH_TRIGGER_KM before the blockage and divert immediately
+          const safeKm = isOnRoute ? Math.max(simDistKm, Math.min(divKm, nextDistKm)) : simDistKm;
           const safePt = interpolateAtDist(routeCoords, cumDistances, safeKm);
           updateHudAtDistance(safeKm, false);
           activateDiversionNow(h, safePt.pos);
@@ -883,7 +901,7 @@
         }
 
         // Update live approach countdown in warning banner while getting closer
-        if (dNext <= 15.0) {
+        if (isOnRoute && dNext <= 16.0) {
           const banner = $("hazardAlertBanner");
           if (banner && banner.classList.contains("active")) {
             banner.textContent = `⚠️ ${h.label} in ${dNext.toFixed(1)} km — Alternative direction triggers at ${APPROACH_TRIGGER_KM.toFixed(1)} km`;
@@ -913,6 +931,7 @@
 
   function resetRide() {
     pauseRide();
+    rerouteInFlightCount = 0;
     isHoldingForReroute = false;
     routeGeneration++;
     clearHazardLayers();
@@ -1080,16 +1099,40 @@
   }
 
   // ---------------- SSE Status ----------------
+  let lastEspState = { connected: false, oled_ready: false };
   function updateEspPill(st) {
+    lastEspState = st || lastEspState;
     const dot = $("espDot");
     const txt = $("espStatusText");
+    const pill = $("espStatusPill");
     if (st.connected) {
       dot.classList.add("online");
       txt.textContent = `ESP32: ${st.port} (OLED ${st.oled_ready ? st.oled_addr : "ERR"})`;
     } else {
       dot.classList.remove("online");
-      txt.textContent = "ESP32: Disconnected";
+      txt.textContent = st.last_error ? "ESP32: Disconnected (Click)" : "ESP32: Disconnected";
     }
+    if (pill) {
+      pill.title = st.last_error || (st.connected ? `Connected on ${st.port} — click to rescan OLED` : "Click to connect ESP32");
+    }
+  }
+
+  if ($("espStatusPill")) {
+    $("espStatusPill").addEventListener("click", async () => {
+      if (lastEspState.connected) {
+        await fetch("/api/esp32/oled-scan", { method: "POST" }).catch(() => {});
+      } else {
+        const r = await fetch("/api/esp32/connect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        }).catch(() => null);
+        if (r) {
+          const res = await r.json().catch(() => ({}));
+          if (res.status) updateEspPill(res.status);
+        }
+      }
+    });
   }
 
   const sse = new EventSource("/api/events");

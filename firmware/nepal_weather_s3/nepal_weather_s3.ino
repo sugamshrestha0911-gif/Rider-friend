@@ -43,6 +43,7 @@ Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, -1, 100000UL, 100000UL);
 I2SClass i2sSpeaker(I2S_NUM_0);
 I2SClass i2sMic(I2S_NUM_1);
 
+bool wireBegun      = false;
 bool oledReady      = false;
 uint8_t oledAddr    = 0x3C;
 uint8_t oledI2cErr  = 0;
@@ -167,7 +168,9 @@ void setLedIdle() {
 
 // -------------------- I2C Bus Recovery & OLED Init --------------------
 void recoverI2CBus() {
-  Wire.end();
+  if (wireBegun) {
+    Wire.end();
+  }
   pinMode(OLED_SDA, INPUT_PULLUP);
   pinMode(OLED_SCL, INPUT_PULLUP);
   delayMicroseconds(20);
@@ -194,6 +197,7 @@ void recoverI2CBus() {
   }
 
   Wire.begin(OLED_SDA, OLED_SCL);
+  wireBegun = true;
   Wire.setClock(100000); // 100 kHz reliable clock
 }
 
@@ -965,6 +969,9 @@ void handleOledScan() {
 }
 
 void handlePing() {
+  if (!oledReady) {
+    initOLED();
+  }
   Serial.println("PONG");
   JsonDocument doc;
   doc["oled"] = oledReady;

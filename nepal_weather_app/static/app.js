@@ -32,15 +32,19 @@
     const flags = $("hwFlags");
     const sel = $("portSelect");
 
+    const pill = $("espStatusPill");
     if (st.connected) {
       dot.classList.add("online");
       txt.textContent = `ESP32: ${st.port} (OLED ${st.oled_ready ? st.oled_addr : "ERR"})`;
     } else {
       dot.classList.remove("online");
-      txt.textContent = "ESP32: Disconnected";
+      txt.textContent = st.last_error ? `ESP32: Disconnected (Check Log)` : "ESP32: Disconnected";
+    }
+    if (pill) {
+      pill.title = st.last_error || (st.connected ? `Connected on ${st.port}` : "Click Connect ESP32 below");
     }
 
-    flags.textContent = `OLED: ${st.oled_ready ? "OK (" + st.oled_addr + ")" : "Not Ready"} | Speaker: ${st.speaker_ready ? "OK" : "--"} | Mic: ${st.mic_ready ? "OK" : "--"}`;
+    flags.textContent = `OLED: ${st.oled_ready ? "OK (" + st.oled_addr + ")" : "Not Ready"} | Speaker: ${st.speaker_ready ? "OK" : "--"} | Mic: ${st.mic_ready ? "OK" : "--"}${st.last_error ? " • " + st.last_error : ""}`;
 
     if (Array.isArray(st.available_ports) && sel) {
       const prev = sel.value;
@@ -308,11 +312,14 @@
 
   $("connectBtn").addEventListener("click", async () => {
     const port = $("portSelect").value || null;
-    await fetch("/api/esp32/connect", {
+    const r = await fetch("/api/esp32/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ port }),
     });
+    const res = await r.json().catch(() => ({}));
+    if (res.status) updateEspStatus(res.status);
+    if (!res.ok && res.error) appendLog("sys", `Connect failed: ${res.error}`);
   });
   $("disconnectBtn").addEventListener("click", async () => {
     await fetch("/api/esp32/disconnect", { method: "POST" });

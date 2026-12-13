@@ -118,6 +118,12 @@ class ESP32Bridge:
         self.last_transcript: str = ""
         self.last_wav_bytes: bytes = b""
         self.logs: list[dict[str, Any]] = []
+        self._last_nav_sent_ts: float = 0.0
+        self._last_weather_payload: dict[str, Any] | None = None
+        self._last_nav_payload: dict[str, Any] | None = None
+        self._last_display_mode: str = ""
+        self._session_synced: bool = False
+        self._status_received: bool = False
 
         self._reader_thread: threading.Thread | None = None
 
@@ -222,18 +228,24 @@ class ESP32Bridge:
                 self._ser = None
 
             try:
-                ser = serial.Serial(
-                    port=target,
-                    baudrate=BAUD_RATE,
-                    timeout=0.15,
-                    write_timeout=5.0,
-                )
-                # Keep DTR/RTS gentle for ESP32-S3 USB CDC
+                # Set DTR/RTS before opening to avoid an unintended RTS reset pulse on ESP32-S3 HWCDC
+                ser = serial.Serial()
+                ser.port = target
+                ser.baudrate = BAUD_RATE
+                ser.timeout = 0.15
+                ser.write_timeout = 1.5
+                ser.dsrdtr = False
+                ser.rtscts = False
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
                 ser.dtr = True
                 ser.rts = False
                 self._ser = ser
                 self.port_name = target
                 self.connected = True
+                self._session_synced = False
+                self._status_received = False
                 self.last_error = ""
                 self._emit("log", {"dir": "sys", "text": f"Connected to {target} @ {BAUD_RATE}"})
                 self._emit("status", self.get_status())
@@ -241,12 +253,18 @@ class ESP32Bridge:
                 self.connected = False
                 self.port_name = None
                 self.last_error = str(exc)
+                self._emit("log", {"dir": "sys", "text": f"Connect error ({target}): {exc}"})
                 self._emit("status", self.get_status())
                 return {"ok": False, "error": str(exc)}
 
-        # Probe device shortly after opening
-        threading.Timer(0.4, self.ping).start()
+        # Probe device shortly after opening (and retry once if board needed boot time)
+        threading.Timer(0.5, self.ping).start()
+        threading.Timer(1.8, self._retry_initial_ping).start()
         return {"ok": True, "port": target}
+
+    def _retry_initial_ping(self) -> None:
+        if self.connected and not self._status_received:
+            self.ping()
 
     def disconnect(self, disable_auto: bool = False) -> None:
         if disable_auto:
@@ -280,7 +298,14 @@ class ESP32Bridge:
                 self._emit("log", {"dir": "tx", "text": short})
                 return True
             except Exception as exc:
-                self.last_error = str(exc)
+                err_msg = str(exc)
+                if isinstance(exc, serial.SerialTimeoutException) or "timeout" in err_msg.lower():
+                    err_msg = (
+                        f"Serial write timeout on {self.port_name}: ESP32 did not read USB CDC data "
+                        "(ensure nepal_weather_s3.ino is flashed with CDCOnBoot=cdc or press RST)."
+                    )
+                self.last_error = err_msg
+                self._emit("log", {"dir": "sys", "text": err_msg})
                 self._handle_serial_drop()
                 return False
 
@@ -294,11 +319,86 @@ class ESP32Bridge:
         self._emit("voice_state", {"state": "listening", "source": "esp32"})
         return self.send_line("LISTEN")
 
+    @staticmethod
+    def _clean_ascii(text: Any, max_len: int, fallback: str = "") -> str:
+        raw = str(text or "")
+        ascii_only = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in raw)
+        cleaned = " ".join(ascii_only.split()).strip()
+        # Strip dangling prepositions left after removing non-ASCII street names
+        for tail in (" onto", " toward", " towards", " on", " at"):
+            if cleaned.lower().endswith(tail):
+                cleaned = cleaned[: -len(tail)].strip()
+        if not cleaned:
+            cleaned = fallback
+        if len(cleaned) > max_len:
+            cleaned = cleaned[: max_len - 1].rstrip() + "."
+        return cleaned
+
+    def cache_weather(self, payload: dict[str, Any]) -> None:
+        self._last_weather_payload = dict(payload)
+        self._last_display_mode = "weather"
+
+    def cache_nav(self, payload: dict[str, Any]) -> None:
+        self._last_nav_payload = dict(payload)
+        self._last_display_mode = "nav"
+
+    def _sync_cached_screen(self) -> None:
+        if not self.connected or self._session_synced:
+            return
+        self._session_synced = True
+        if self._last_display_mode == "nav" and self._last_nav_payload:
+            self.send_nav(self._last_nav_payload)
+        elif self._last_weather_payload:
+            self.send_weather(self._last_weather_payload)
+
     def send_weather(self, payload: dict[str, Any]) -> bool:
-        return self.send_line("WEATHER:" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        self.cache_weather(payload)
+        if not self.connected:
+            return False
+        compact = {
+            "city": self._clean_ascii(payload.get("city"), 18, "Nepal"),
+            "temp": round(float(payload.get("temp", 0.0)), 1),
+            "aqi": int(payload.get("aqi", payload.get("us_aqi", 0))),
+            "condition": self._clean_ascii(payload.get("condition"), 18, "Clear"),
+            "humidity": int(payload.get("humidity", 0)),
+            "wind": round(float(payload.get("wind", 0.0)), 1),
+            "high": round(float(payload.get("high", 0.0)), 1),
+            "low": round(float(payload.get("low", 0.0)), 1),
+            "icon": self._clean_ascii(payload.get("icon"), 14, "sun"),
+        }
+        return self.send_line("WEATHER:" + json.dumps(compact, separators=(",", ":"), ensure_ascii=True))
 
     def send_nav(self, payload: dict[str, Any]) -> bool:
-        return self.send_line("NAV:" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        self.cache_nav(payload)
+        if not self.connected:
+            return False
+        hazard = self._clean_ascii(payload.get("hazard"), 20, "")
+        now = time.monotonic()
+        # Prevent flooding ESP32-S3 256-byte USB CDC RX buffer while flushOLED() runs
+        if not hazard and (now - self._last_nav_sent_ts) < 0.38:
+            return False
+        if hazard and (now - self._last_nav_sent_ts) < 0.16:
+            time.sleep(0.16 - (now - self._last_nav_sent_ts))
+        self._last_nav_sent_ts = time.monotonic()
+
+        corner_in = payload.get("corner") or {}
+        compact = {
+            "dest": self._clean_ascii(payload.get("dest"), 14, "Dest"),
+            "dist_km": round(float(payload.get("dist_km", 0.0)), 1),
+            "eta_min": int(payload.get("eta_min", 0)),
+            "progress": round(float(payload.get("progress", 0.0)), 1),
+            "alt": bool(payload.get("alt", False)),
+            "maneuver": self._clean_ascii(payload.get("maneuver"), 14, "straight"),
+            "instruction": self._clean_ascii(payload.get("instruction"), 38, "Continue on route"),
+            "hazard": hazard,
+            "corner": {
+                "city": self._clean_ascii(corner_in.get("city"), 10, "NP"),
+                "temp": round(float(corner_in.get("temp", 0.0)), 1),
+                "aqi": int(corner_in.get("aqi", 0)),
+                "icon": self._clean_ascii(corner_in.get("icon"), 14, "sun"),
+            },
+        }
+        return self.send_line("NAV:" + json.dumps(compact, separators=(",", ":"), ensure_ascii=True))
 
     def send_pcm(self, pcm: bytes, label: str = "PCM") -> dict[str, Any]:
         """Stream raw 16kHz 16-bit mono PCM bytes to the ESP32 MAX98357A speaker."""
@@ -398,11 +498,14 @@ class ESP32Bridge:
                 elif line.startswith("STATUS:"):
                     try:
                         st = json.loads(line[7:])
+                        self._status_received = True
                         self.oled_ready = bool(st.get("oled", self.oled_ready))
                         self.oled_addr = str(st.get("addr", self.oled_addr))
                         self.speaker_ready = bool(st.get("speaker", self.speaker_ready))
                         self.mic_ready = bool(st.get("mic", self.mic_ready))
                         self._emit("status", self.get_status())
+                        if not self._session_synced:
+                            threading.Thread(target=self._sync_cached_screen, daemon=True).start()
                     except json.JSONDecodeError:
                         pass
 
@@ -413,10 +516,13 @@ class ESP32Bridge:
                         self.oled_addr = str(sc.get("addr", self.oled_addr))
                         self._emit("oled_scan", sc)
                         self._emit("status", self.get_status())
+                        if self.oled_ready and not self._session_synced:
+                            threading.Thread(target=self._sync_cached_screen, daemon=True).start()
                     except json.JSONDecodeError:
                         pass
 
                 elif line.startswith("READY:"):
+                    self._session_synced = False
                     self.ping()
 
             except Exception as exc:

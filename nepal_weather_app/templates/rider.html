@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pathao Rider Dispatch &amp; Hazard Rerouting — Nepal</title>
+  <title>Sawari Surakshya • Rider Dispatch &amp; Hazard Rerouting</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -21,7 +21,7 @@
         <a href="/" class="nav-tab">Weather &amp; AQI</a>
         <a href="/rider" class="nav-tab active">&#127949; Rider Direction</a>
       </nav>
-      <div class="esp-pill">
+      <div class="esp-pill" id="espStatusPill" style="cursor:pointer;" title="Click to connect ESP32 / scan OLED">
         <span class="dot" id="espDot"></span>
         <span id="espStatusText">ESP32: Checking...</span>
       </div>
@@ -184,6 +184,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="/static/rider.js"></script>
+  <script src="/static/rider.js?v=6"></script>
 </body>
 </html>
